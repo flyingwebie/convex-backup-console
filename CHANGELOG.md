@@ -3,7 +3,10 @@
 All notable changes to the Convex Backup Console. Versions follow [SemVer](https://semver.org); images are
 published as `ghcr.io/flyingwebie/convex-backup-console:<version>`.
 
-## 1.0.0-beta.5 — 2026-12-02
+## 1.0.0 — 2026-12-02
+
+The first stable release. The console is out of beta: everything from the `1.0.0-beta` series, plus the
+changes below. Upgrading from any beta needs no manual steps — the database migrates itself on start.
 
 ### Added
 

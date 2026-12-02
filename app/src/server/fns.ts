@@ -332,7 +332,7 @@ function listRestores(ws: string, limit: number) {
     source_kind: 'self_hosted' | 'cloud' | null
     source_deployment_type: string | null
     job_name: string | null
-    /** 1 = stored files restored too, 0 = documents only, null = not recorded (restores before 1.0.0-beta.5). */
+    /** 1 = stored files restored too, 0 = documents only, null = not recorded (restores before 1.0.0). */
     include_files: number | null
     source_name: string | null
     backup_at: number | null

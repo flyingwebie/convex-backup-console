@@ -11,7 +11,7 @@ whole backup estate on one map, spin up a brand-new bucket in under a minute, an
 confidence instead of hope. Plus a production-ready **Convex-on-Coolify** template to run the
 instances themselves.
 
-[![Version](https://img.shields.io/badge/version-1.0.0--beta.4-orange.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](CHANGELOG.md)
 [![AGPL-3.0-or-later License](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 [![Deploy on Coolify](https://img.shields.io/badge/deploy%20on-Coolify-8C52FF?logo=coolify&logoColor=white)](docs/coolify.md)
 [![Convex](https://img.shields.io/badge/Convex-self--hosted%20%26%20Cloud-EE342F)](https://convex.dev)
