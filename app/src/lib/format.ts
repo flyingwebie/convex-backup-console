@@ -52,7 +52,27 @@ export const CRON_PRESETS = Object.entries(PRESETS)
 
 export function describeCron(cron: string | null) {
   if (!cron) return 'Manual only'
-  return PRESETS[cron] ?? cron
+  return PRESETS[cron] ?? cronInWords(cron) ?? cron
+}
+
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+
+/** Plain words for the common cron shapes (a fixed time, daily / weekly / monthly); `null` for anything else. */
+function cronInWords(cron: string) {
+  const [min, hour, dom, month, dow, ...rest] = cron.trim().split(/\s+/)
+  if (rest.length || month !== '*' || !/^\d+$/.test(min ?? '')) return null
+  const everyHours = /^\*\/(\d+)$/.exec(hour ?? '')
+  if (everyHours && min === '0' && dom === '*' && dow === '*' && Number(everyHours[1]) > 0 && 24 % Number(everyHours[1]) === 0) return `Every ${everyHours[1]} hours`
+  if (!/^\d+$/.test(hour ?? '')) return null
+  const at = `${hour.padStart(2, '0')}:${min.padStart(2, '0')}`
+  if (dom === '*' && dow === '*') return `Daily at ${at}`
+  if (dom === '*' && /^[0-7]$/.test(dow)) return `Weekly, ${WEEKDAYS[Number(dow) % 7]} ${at}`
+  if (dow === '*' && /^\d+$/.test(dom)) {
+    const n = Number(dom)
+    const suffix = n % 10 === 1 && n !== 11 ? 'st' : n % 10 === 2 && n !== 12 ? 'nd' : n % 10 === 3 && n !== 13 ? 'rd' : 'th'
+    return `Monthly, ${n}${suffix} at ${at}`
+  }
+  return null
 }
 
 export function describeRetention(j: { keep_last: number | null; keep_daily: number | null; keep_weekly: number | null; keep_monthly: number | null }) {
@@ -88,4 +108,19 @@ export const PROVIDER_LABEL: Record<string, string> = {
   b2: 'B2',
   wasabi: 'Wasabi',
   local: 'Local',
+}
+
+/** Full provider name for places with room for it (topology nodes, restore details). */
+export const PROVIDER_NAME: Record<string, string> = {
+  r2: 'Cloudflare R2',
+  aws: 'Amazon S3',
+  s3: 'S3-compatible',
+  b2: 'Backblaze B2',
+  wasabi: 'Wasabi',
+  local: 'Local disk',
+}
+
+/** Host (and path, if any) of a URL without the scheme — how an instance is recognised at a glance. */
+export function hostOf(url: string | null | undefined) {
+  return url ? url.replace(/^https?:\/\//, '').replace(/\/+$/, '') : ''
 }

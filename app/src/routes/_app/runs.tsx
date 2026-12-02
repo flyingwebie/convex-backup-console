@@ -6,6 +6,8 @@ import {
   ArrowUp,
   ArrowUpDown,
   ChevronDown,
+  Cloud,
+  Copy,
   Download,
   EyeOff,
   FileLock2,
@@ -16,8 +18,10 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Server,
   SquareTerminal,
   Trash2,
+  Undo2,
   TriangleAlert,
   X,
 } from 'lucide-react'
@@ -30,9 +34,10 @@ import { getRunContents, getScrubRules } from '~/server/fns'
 import { useServerFn as useFn } from '@tanstack/react-start'
 import { Fragment, useEffect } from 'react'
 import { useMemo, useState } from 'react'
+import { toast } from 'sonner'
 import { z } from 'zod'
 import { PageBody, PageHeader } from '~/components/page'
-import { NodeCard, PipelineSteps, StatusDot, EntityChip, type DotStatus, type PipelineStepItem } from '~/components/viz'
+import { NodeCard, PipelineSteps, StatusDot, EntityChip, type DotStatus, type NodeTag } from '~/components/viz'
 import { Alert, AlertDescription, AlertTitle } from '~/components/ui/alert'
 import { Badge } from '~/components/ui/badge'
 import { Button } from '~/components/ui/button'
@@ -46,11 +51,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '~
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '~/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '~/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipTrigger } from '~/components/ui/tooltip'
-import { duration, formatBytes, formatDate, stageDuration, timeAgo } from '~/lib/format'
+import { duration, formatBytes, formatDate, hostOf, timeAgo } from '~/lib/format'
+import { deriveRunSteps } from '~/lib/run-steps'
 import { cn } from '~/lib/utils'
 import { useAction, usePolling } from '~/lib/use-action'
 import { useWorkspace } from '~/lib/use-workspace'
-import { deleteRun, getRuns, restoreBackup, runJobNow, type RunView } from '~/server/fns'
+import { deleteRun, deleteRuns, getRuns, restoreBackup, runJobNow, type RunView } from '~/server/fns'
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '~/components/ui/alert-dialog'
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -86,74 +92,17 @@ function RunStatus({ status, label }: { status: RunView['status']; label?: strin
   )
 }
 
-const STAGE_LABELS: Record<string, string> = { export: 'Export', compress: 'Compress', encrypt: 'Encrypt', upload: 'Upload', verify: 'Verify' }
-const STAGE_ORDER = ['export', 'compress', 'encrypt', 'upload', 'verify'] as const
-
-/** Real per-stage timings recorded by backup.server.ts (`runs.stages`), with real durations ("12.4s"). */
-function stepsFromStages(stages: NonNullable<RunView['stages']>): PipelineStepItem[] {
-  return STAGE_ORDER.map((id) => {
-    const s = stages.find((x) => x.id === id)
-    if (!s) return { id, label: STAGE_LABELS[id], status: 'pending' as const }
-    const detail = s.status === 'failed' || s.status === 'skipped' ? s.detail : (stageDuration(s.startedAt, s.endedAt) ?? undefined)
-    return { id, label: STAGE_LABELS[id], status: s.status, detail }
-  })
-}
-
 /**
- * Honest run → PipelineStep mapping (DESIGN.md §5.4/§5.6: "map existing run statuses to pipeline
- * states honestly, don't fake timings"). Runs made since per-stage tracking shipped carry real
- * timings in `r.stages` (used via `stepsFromStages` above, including a live active step while the
- * run is in progress and a real Verify stage). Older runs have `stages: null`; for those we fall
- * back to deriving status only from what was persisted before: overall run status, whether the
- * archive was encrypted, and each destination's own copy status — never a faked duration.
+ * Where a backup's file is right now — the question the Runs table has to answer at a glance:
+ * `stored` (at least one copy can still be restored or downloaded), `removed` (it was stored, then
+ * deleted by retention or the deletion policy — the row is history only), `none` (the run never
+ * produced a stored copy), `pending` (still running).
  */
-function deriveRunSteps(r: RunView): PipelineStepItem[] {
-  if (r.stages?.length) return stepsFromStages(r.stages)
-
-  const copies = r.copies.filter((c) => !c.deleted)
-  const anyUploadFailed = copies.some((c) => c.status === 'failed')
-  const allUploadOk = copies.length > 0 && copies.every((c) => c.status === 'ok')
-
-  if (r.status === 'running') {
-    return [
-      { id: 'export', label: 'Export', status: 'done' },
-      { id: 'compress', label: 'Compress', status: 'done' },
-      { id: 'encrypt', label: 'Encrypt', status: r.encrypted ? 'done' : 'skipped' },
-      { id: 'upload', label: 'Upload', status: 'active' },
-      { id: 'verify', label: 'Verify', status: 'pending' },
-    ]
-  }
-  if (r.status === 'failed' && r.bytes == null) {
-    // Failed before an archive was produced — the earliest stage is the honest place to put it.
-    return [
-      { id: 'export', label: 'Export', status: 'failed', detail: r.error ?? undefined },
-      { id: 'compress', label: 'Compress', status: 'pending' },
-      { id: 'encrypt', label: 'Encrypt', status: 'pending' },
-      { id: 'upload', label: 'Upload', status: 'pending' },
-      { id: 'verify', label: 'Verify', status: 'pending' },
-    ]
-  }
-  if (r.status === 'failed' && r.encrypted === false && /encrypt|key/i.test(r.error ?? '')) {
-    return [
-      { id: 'export', label: 'Export', status: 'done' },
-      { id: 'compress', label: 'Compress', status: 'done' },
-      { id: 'encrypt', label: 'Encrypt', status: 'failed', detail: r.error ?? undefined },
-      { id: 'upload', label: 'Upload', status: 'pending' },
-      { id: 'verify', label: 'Verify', status: 'pending' },
-    ]
-  }
-  return [
-    { id: 'export', label: 'Export', status: 'done' },
-    { id: 'compress', label: 'Compress', status: 'done' },
-    { id: 'encrypt', label: 'Encrypt', status: r.encrypted ? 'done' : 'skipped' },
-    {
-      id: 'upload',
-      label: 'Upload',
-      status: copies.length === 0 ? (r.status === 'failed' ? 'failed' : 'skipped') : anyUploadFailed ? (allUploadOk ? 'done' : 'failed') : 'done',
-      detail: anyUploadFailed ? copies.find((c) => c.status === 'failed')?.error ?? undefined : undefined,
-    },
-    { id: 'verify', label: 'Verify', status: 'skipped', detail: 'not recorded for this backup' },
-  ]
+function storageOf(r: RunView) {
+  const stored = r.copies.filter((c) => c.status === 'ok' && !c.deleted)
+  const removed = r.copies.filter((c) => c.status === 'ok' && c.deleted)
+  const state = stored.length ? ('stored' as const) : r.status === 'running' ? ('pending' as const) : removed.length ? ('removed' as const) : ('none' as const)
+  return { state, stored, removed, removedAt: removed.length ? Math.max(...removed.map((c) => c.deleted_at ?? 0)) : null }
 }
 
 /** Start of a local calendar day ('YYYY-MM-DD'), optionally shifted by whole days. */
@@ -179,6 +128,9 @@ function Runs() {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState<'all' | keyof typeof STATUSES>('all')
   const [instance, setInstance] = useState('all')
+  const [kept, setKept] = useState<'all' | 'stored' | 'gone'>('all')
+  const [selected, setSelected] = useState<Set<string>>(() => new Set())
+  const [bulkDeleting, setBulkDeleting] = useState(false)
   const [sort, setSort] = useState<Sort>({ key: 'started', dir: 'desc' })
   const [expanded, setExpanded] = useState<string | null>(null)
   const { can: allowed } = useWorkspace()
@@ -209,6 +161,7 @@ function Runs() {
         r.started_at >= from &&
         r.started_at < to &&
         (status === 'all' || r.status === status) &&
+        (kept === 'all' || (kept === 'stored' ? storageOf(r).state === 'stored' : ['removed', 'none'].includes(storageOf(r).state))) &&
         (instance === 'all' || (r.instance_id ?? 'deleted') === instance) &&
         (!q ||
           [r.instance_name, r.job_name, r.trigger, r.error ?? '', r.status, ...r.copies.map((c) => destName(c.destination_id))]
@@ -224,8 +177,45 @@ function Runs() {
       const y = value(b)
       return (x < y ? -1 : x > y ? 1 : 0) * dir || (b.started_at - a.started_at)
     })
-  }, [data.runs, query, status, instance, sort, search.from, search.to])
-  const filtering = Boolean(query || status !== 'all' || instance !== 'all' || search.from || search.to)
+  }, [data.runs, query, status, instance, kept, sort, search.from, search.to])
+  const filtering = Boolean(query || status !== 'all' || instance !== 'all' || kept !== 'all' || search.from || search.to)
+  const canDelete = allowed('purge')
+  // What's on screen, split by whether the file still exists — shown above the table so "which of
+  // these can I still restore?" is answered before reading a single row.
+  const tally = useMemo(() => {
+    let stored = 0
+    let bytes = 0
+    let gone = 0
+    for (const r of runs) {
+      const st = storageOf(r)
+      if (st.state === 'removed' || st.state === 'none') gone++
+      if (st.state !== 'stored') continue
+      stored++
+      bytes += (r.bytes ?? 0) * st.stored.length
+    }
+    return { stored, bytes, gone }
+  }, [runs])
+  const selectable = useMemo(() => runs.filter((r) => r.status !== 'running'), [runs])
+  // Selection follows the data: a run that was deleted (here or elsewhere) drops out of it.
+  const picked = useMemo(() => data.runs.filter((r) => selected.has(r.id) && r.status !== 'running'), [data.runs, selected])
+  const allPicked = selectable.length > 0 && selectable.every((r) => selected.has(r.id))
+  const somePicked = selectable.some((r) => selected.has(r.id))
+  const toggleOne = (id: string, on: boolean) =>
+    setSelected((old) => {
+      const next = new Set(old)
+      if (on) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  const toggleAll = (on: boolean) =>
+    setSelected((old) => {
+      const next = new Set(old)
+      for (const r of selectable) {
+        if (on) next.add(r.id)
+        else next.delete(r.id)
+      }
+      return next
+    })
   const setDates = (next: { from?: string; to?: string }) =>
     navigate({ search: (s) => ({ ...s, from: next.from || undefined, to: next.to || undefined }), replace: true })
   const toggleSort = (key: SortKey) =>
@@ -234,6 +224,7 @@ function Runs() {
     setQuery('')
     setStatus('all')
     setInstance('all')
+    setKept('all')
     setDates({})
   }
 
@@ -241,7 +232,7 @@ function Runs() {
     <>
       <PageHeader
         title="Runs & restores"
-        description="Every backup run and its copies. Download or restore any copy still stored."
+        description="Every backup run, where its file is stored now, and every restore made from one."
         actions={
           <>
             <Button size="sm" variant="outline" disabled={runPending} onClick={() => navigate({})}>
@@ -301,6 +292,14 @@ function Runs() {
                     {instances.map(([id, name]) => <SelectItem key={id} value={id}>{name}</SelectItem>)}
                   </SelectContent>
                 </Select>
+                <Select value={kept} onValueChange={(v) => setKept(v as typeof kept)}>
+                  <SelectTrigger className="w-44" aria-label="Storage"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">Stored or not</SelectItem>
+                    <SelectItem value="stored">Still stored</SelectItem>
+                    <SelectItem value="gone">No longer stored</SelectItem>
+                  </SelectContent>
+                </Select>
                 <div className="flex items-center gap-1">
                   <Input type="date" value={search.from ?? ''} max={search.to} onChange={(e) => setDates({ from: e.target.value, to: search.to })} className="w-36" aria-label="From date" />
                   <span className="text-muted-foreground text-sm">to</span>
@@ -309,9 +308,24 @@ function Runs() {
                 {filtering && (
                   <Button size="sm" variant="ghost" onClick={clearFilters}><X /> Clear</Button>
                 )}
-                <span className="text-muted-foreground ml-auto hidden font-mono text-xs sm:inline">{runs.length} runs</span>
               </div>
             ) : null}
+            {runs.length > 0 && (
+              <div className="text-muted-foreground mb-3 hidden flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:flex">
+                <span className="font-mono">{runs.length} run{runs.length === 1 ? '' : 's'}</span>
+                <span className="flex items-center gap-1.5">
+                  <StatusDot status="success" size="sm" />
+                  <span><span className="text-foreground font-medium">{tally.stored} still stored</span> · {formatBytes(tally.bytes)} — can be restored or downloaded</span>
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <StatusDot status="neutral" size="sm" />
+                  <span><span className="text-foreground font-medium">{tally.gone} history only</span> — the file is gone, the record stays</span>
+                </span>
+              </div>
+            )}
+            {canDelete && picked.length > 0 && (
+              <SelectionBar picked={picked} onClear={() => setSelected(new Set())} onDelete={() => setBulkDeleting(true)} />
+            )}
             {data.runs.length === 0 && !search.from && !search.to ? (
               <Empty className="border">
                 <EmptyHeader>
@@ -337,37 +351,58 @@ function Runs() {
                   <Table>
                     <TableHeader>
                       <TableRow>
-                        <SortHead label="Started" k="started" sort={sort} onSort={toggleSort} className="pl-4" />
+                        {canDelete && (
+                          <TableHead className="w-10 pl-4">
+                            <Checkbox
+                              checked={allPicked ? true : somePicked ? 'indeterminate' : false}
+                              onCheckedChange={(v) => toggleAll(v === true)}
+                              aria-label={allPicked ? 'Deselect all backups in this list' : 'Select all backups in this list'}
+                            />
+                          </TableHead>
+                        )}
+                        <SortHead label="Started" k="started" sort={sort} onSort={toggleSort} className={canDelete ? undefined : 'pl-4'} />
                         <SortHead label="Instance / job" k="instance" sort={sort} onSort={toggleSort} />
                         <SortHead label="Status" k="status" sort={sort} onSort={toggleSort} />
                         <TableHead>Pipeline</TableHead>
                         <SortHead label="Size" k="size" sort={sort} onSort={toggleSort} />
-                        <TableHead>Copies</TableHead>
+                        <TableHead>Stored now</TableHead>
                         <TableHead className="w-52" />
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {runs.length === 0 && (
                         <TableRow>
-                          <TableCell colSpan={7} className="text-muted-foreground py-10 text-center text-sm">
+                          <TableCell colSpan={canDelete ? 8 : 7} className="text-muted-foreground py-10 text-center text-sm">
                             No backups match these filters.{' '}
                             {filtering && <button type="button" className="underline" onClick={clearFilters}>Clear filters</button>}
                           </TableCell>
                         </TableRow>
                       )}
                       {runs.map((r) => {
-                        const available = r.copies.filter((c) => c.status === 'ok' && !c.deleted)
+                        const store = storageOf(r)
+                        const available = store.stored
                         const steps = deriveRunSteps(r)
                         const isExpanded = expanded === r.id
+                        const isPicked = selected.has(r.id)
                         return (
                           <Fragment key={r.id}>
-                            <TableRow>
-                              <TableCell className="pl-4">
+                            <TableRow data-state={isPicked ? 'selected' : undefined} className={cn(store.state === 'removed' && !isPicked && 'bg-muted/25')}>
+                              {canDelete && (
+                                <TableCell className="pl-4">
+                                  <Checkbox
+                                    checked={isPicked}
+                                    disabled={r.status === 'running'}
+                                    onCheckedChange={(v) => toggleOne(r.id, v === true)}
+                                    aria-label={`Select the backup of ${r.instance_name} from ${formatDate(r.started_at)}`}
+                                  />
+                                </TableCell>
+                              )}
+                              <TableCell className={canDelete ? undefined : 'pl-4'}>
                                 <Tooltip>
                                   <TooltipTrigger asChild><span className="text-sm">{timeAgo(r.started_at)}</span></TooltipTrigger>
                                   <TooltipContent>{formatDate(r.started_at)}</TooltipContent>
                                 </Tooltip>
-                                <div className="text-muted-foreground text-xs">
+                                <div className="text-muted-foreground max-w-44 truncate text-xs" title={r.trigger}>
                                   {r.trigger.startsWith('manual:') ? `manual · ${r.trigger.slice(7)}` : r.trigger}
                                   {duration(r.started_at, r.finished_at) && ` · ${duration(r.started_at, r.finished_at)}`}
                                 </div>
@@ -396,33 +431,13 @@ function Runs() {
                                 {formatBytes(r.bytes)} {r.encrypted && <Lock className="text-muted-foreground inline size-3" aria-label="Encrypted" />}
                               </TableCell>
                               <TableCell>
-                                <div className="flex flex-wrap gap-1">
-                                  {r.copies.map((c) => (
-                                    <Tooltip key={c.destination_id}>
-                                      <TooltipTrigger asChild>
-                                        <span>
-                                          <EntityChip
-                                            kind="destination"
-                                            name={destName(c.destination_id)}
-                                            status={c.status === 'ok' && !c.deleted ? 'success' : c.status === 'failed' ? 'danger' : 'neutral'}
-                                            size="sm"
-                                            className={c.deleted ? 'text-muted-foreground line-through' : c.status === 'failed' ? 'border-danger/40' : ''}
-                                          />
-                                        </span>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        {c.status === 'failed' ? c.error : c.deleted ? 'Pruned by retention' : c.key}
-                                        {c.locked_until && c.locked_until > Date.now() && ` · locked until ${formatDate(c.locked_until)}`}
-                                      </TooltipContent>
-                                    </Tooltip>
-                                  ))}
-                                </div>
+                                <StoredCell r={r} destName={destName} />
                               </TableCell>
                               <TableCell className="pr-4 text-right">
                                 <div className="flex justify-end gap-1">
                                 {(r.status === 'ok' || r.status === 'partial') && (
-                                  <Button size="sm" variant="ghost" onClick={() => setContents(r)} aria-label="Contents">
-                                    <ListTree /> Contents
+                                  <Button size="sm" variant="ghost" onClick={() => setContents(r)} aria-label="Contents" title="See what is inside this backup">
+                                    <ListTree /> <span className="hidden 2xl:inline">Contents</span>
                                   </Button>
                                 )}
                                 {available.length > 0 && allowed('download') && (
@@ -470,7 +485,7 @@ function Runs() {
                             </TableRow>
                             {isExpanded && (
                               <TableRow className="hover:bg-transparent">
-                                <TableCell colSpan={7} className="bg-muted/40 py-3">
+                                <TableCell colSpan={canDelete ? 8 : 7} className="bg-muted/40 py-3">
                                   <PipelineSteps steps={steps} />
                                 </TableCell>
                               </TableRow>
@@ -496,10 +511,212 @@ function Runs() {
           </TabsContent>
         </Tabs>
       </PageBody>
-      <RunContents run={contents} onClose={() => setContents(null)} />
+      <RunContents run={contents} destinations={data.destinations} onClose={() => setContents(null)} />
+      {bulkDeleting && (
+        <BulkDeleteDialog
+          runs={picked}
+          destName={destName}
+          onClose={() => setBulkDeleting(false)}
+          onDone={(failedIds) => {
+            setSelected(new Set(failedIds))
+            setBulkDeleting(false)
+          }}
+        />
+      )}
       {deleting && <DeleteRunDialog run={deleting} destName={destName} onClose={() => setDeleting(null)} />}
       {source && <RestoreDialog data={data} source={source} onClose={() => setSource(null)} onDone={() => navigate({ search: (s) => ({ ...s, tab: 'restores' }) })} />}
     </>
+  )
+}
+
+/**
+ * The "Stored now" cell. Leads with one plain word — Stored / Removed / Nothing stored — because a
+ * struck-through chip alone left people guessing whether a backup could still be restored.
+ */
+function StoredCell({ r, destName }: { r: RunView; destName: (id: string) => string }) {
+  const store = storageOf(r)
+  const failed = r.copies.filter((c) => c.status === 'failed')
+  const failedChips = failed.map((c) => (
+    <Tooltip key={c.destination_id}>
+      <TooltipTrigger asChild>
+        <span><EntityChip kind="destination" name={destName(c.destination_id)} status="danger" size="sm" className="border-danger/40" /></span>
+      </TooltipTrigger>
+      <TooltipContent>Upload failed: {c.error}</TooltipContent>
+    </Tooltip>
+  ))
+  if (store.state === 'pending') return <span className="text-muted-foreground text-sm">Not stored yet</span>
+  if (store.state === 'stored') {
+    return (
+      <div className="flex flex-wrap items-center gap-1">
+        {store.stored.map((c) => (
+          <Tooltip key={c.destination_id}>
+            <TooltipTrigger asChild>
+              <span><EntityChip kind="destination" name={destName(c.destination_id)} status="success" size="sm" /></span>
+            </TooltipTrigger>
+            <TooltipContent>
+              <span className="font-mono">{c.key}</span>
+              {c.locked_until && c.locked_until > Date.now() && ` · locked until ${formatDate(c.locked_until)}`}
+            </TooltipContent>
+          </Tooltip>
+        ))}
+        {failedChips}
+        {store.removed.length > 0 && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="text-muted-foreground text-xs">+{store.removed.length} removed</span>
+            </TooltipTrigger>
+            <TooltipContent>No longer on {store.removed.map((c) => destName(c.destination_id)).join(', ')}</TooltipContent>
+          </Tooltip>
+        )}
+      </div>
+    )
+  }
+  if (store.state === 'removed') {
+    return (
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span className="text-muted-foreground inline-flex flex-col text-xs">
+            <span className="flex items-center gap-1.5 text-sm"><StatusDot status="neutral" size="sm" /> Removed</span>
+            <span>{store.removedAt ? timeAgo(store.removedAt) : ''} · history only</span>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent className="max-w-72">
+          The file was deleted from {store.removed.map((c) => destName(c.destination_id)).join(', ')}
+          {store.removedAt ? ` on ${formatDate(store.removedAt)}` : ''} by the job's retention rules or the workspace deletion policy. It can't be restored or downloaded any more; this row
+          and its recorded contents remain as history.
+        </TooltipContent>
+      </Tooltip>
+      {failedChips}
+      </div>
+    )
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      <span className="text-muted-foreground text-sm">Nothing stored</span>
+      {failedChips}
+    </div>
+  )
+}
+
+function bulkSummary(runs: RunView[]) {
+  const withFiles = runs.filter((r) => storageOf(r).state === 'stored')
+  const locked = withFiles.filter((r) => r.copies.some((c) => c.status === 'ok' && !c.deleted && c.locked_until && c.locked_until > Date.now()))
+  const bytes = withFiles.reduce((n, r) => n + (r.bytes ?? 0) * storageOf(r).stored.length, 0)
+  return { withFiles, locked, bytes, historyOnly: runs.length - withFiles.length }
+}
+
+/** Appears above the table once at least one backup is ticked. */
+function SelectionBar({ picked, onClear, onDelete }: { picked: RunView[]; onClear: () => void; onDelete: () => void }) {
+  const sum = bulkSummary(picked)
+  return (
+    <div className="border-ring/60 bg-accent/60 sticky top-2 z-20 mb-3 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border px-4 py-2.5 backdrop-blur">
+      <span className="text-sm font-medium">{picked.length} backup{picked.length === 1 ? '' : 's'} selected</span>
+      <span className="text-muted-foreground text-xs">
+        {sum.withFiles.length > 0 && <>{sum.withFiles.length} with stored files ({formatBytes(sum.bytes)})</>}
+        {sum.withFiles.length > 0 && sum.historyOnly > 0 && ' · '}
+        {sum.historyOnly > 0 && <>{sum.historyOnly} history only</>}
+      </span>
+      <div className="ml-auto flex items-center gap-2">
+        <Button size="sm" variant="ghost" onClick={onClear}><X /> Clear</Button>
+        <Button size="sm" variant="destructive" onClick={onDelete}><Trash2 /> Delete selected…</Button>
+      </div>
+    </div>
+  )
+}
+
+/** One confirmation for many backups: says exactly what goes (files vs. history) and asks to type DELETE. */
+function BulkDeleteDialog({ runs: live, destName, onClose, onDone }: { runs: RunView[]; destName: (id: string) => string; onClose: () => void; onDone: (failedIds: string[]) => void }) {
+  const del = useServerFn(deleteRuns)
+  const { run, pending } = useAction()
+  const [confirm, setConfirm] = useState('')
+  // What the dialog describes is fixed when it opens: a refresh, or an Object Lock expiring while it
+  // is open, must not change what the typed DELETE applies to.
+  const [runs] = useState(live)
+  const [sum] = useState(() => bulkSummary(live))
+  const deletable = runs.filter((r) => !sum.locked.includes(r))
+  const destinations = [...new Set(sum.withFiles.filter((r) => !sum.locked.includes(r)).flatMap((r) => storageOf(r).stored.map((c) => destName(c.destination_id))))]
+  const oldest = Math.min(...runs.map((r) => r.started_at))
+  const newest = Math.max(...runs.map((r) => r.started_at))
+
+  return (
+    <AlertDialog open onOpenChange={(o) => !o && !pending && onClose()}>
+      <AlertDialogContent className="sm:max-w-lg">
+        <form
+          className="grid gap-4"
+          onSubmit={async (e) => {
+            e.preventDefault()
+            if (confirm !== 'DELETE' || deletable.length === 0) return
+            const res = await run(async () => {
+              // The server takes at most 500 ids per call; a large selection goes in batches.
+              const total = { deleted: 0, failed: [] as { id: string; error: string }[] }
+              const ids = deletable.map((r) => r.id)
+              for (let i = 0; i < ids.length; i += 500) {
+                const batch = ids.slice(i, i + 500)
+                try {
+                  const part = await del({ data: { ids: batch, confirm: 'DELETE' } })
+                  total.deleted += part.deleted
+                  total.failed.push(...part.failed)
+                } catch (err) {
+                  const error = err instanceof Error ? err.message : String(err)
+                  total.failed.push(...batch.map((id) => ({ id, error })))
+                }
+              }
+              return total
+            }, {
+              success: (r) => `${r.deleted} backup${r.deleted === 1 ? '' : 's'} deleted`,
+            })
+            if (!res) return
+            if (res.failed.length) toast.error(`${res.failed.length} could not be deleted and ${res.failed.length === 1 ? 'was' : 'were'} kept: ${res.failed[0].error}`)
+            // Whatever couldn't go (failed or locked) stays ticked so it's easy to see and retry.
+            onDone([...res.failed.map((f) => f.id), ...sum.locked.map((r) => r.id)])
+          }}
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle className="flex items-center gap-2">
+              <TriangleAlert className="text-destructive size-5" /> Delete {deletable.length} backup{deletable.length === 1 ? '' : 's'}?
+            </AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2">
+                <p>
+                  {runs.length === 1 ? `From ${formatDate(oldest)}.` : `Made between ${formatDate(oldest)} and ${formatDate(newest)}.`} This can’t be undone.
+                </p>
+                <ul className="list-disc space-y-1 pl-5">
+                  {sum.withFiles.length - sum.locked.length > 0 && (
+                    <li>
+                      <span className="text-foreground font-medium">{sum.withFiles.length - sum.locked.length} with stored files</span> — permanently deleted from{' '}
+                      {destinations.join(', ')}. You won’t be able to restore or download them.
+                    </li>
+                  )}
+                  {sum.historyOnly > 0 && (
+                    <li>
+                      <span className="text-foreground font-medium">{sum.historyOnly} history only</span> — their files are already gone; only the entries are removed.
+                    </li>
+                  )}
+                </ul>
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {sum.locked.length > 0 && (
+            <Alert>
+              <Lock />
+              <AlertTitle>{sum.locked.length} under Object Lock will be skipped</AlertTitle>
+              <AlertDescription>Locked copies can’t be deleted until their lock expires. They stay selected afterwards.</AlertDescription>
+            </Alert>
+          )}
+          <Field>
+            <FieldLabel htmlFor="bulk-delete-confirm">Type <span className="font-mono">DELETE</span> to confirm</FieldLabel>
+            <Input id="bulk-delete-confirm" value={confirm} onChange={(e) => setConfirm(e.target.value)} autoComplete="off" autoFocus />
+          </Field>
+          <AlertDialogFooter>
+            <Button type="button" variant="outline" disabled={pending} onClick={onClose}>Cancel</Button>
+            <Button type="submit" variant="destructive" disabled={pending || confirm !== 'DELETE' || deletable.length === 0}>
+              <Trash2 /> {pending ? 'Deleting…' : `Delete ${deletable.length} permanently`}
+            </Button>
+          </AlertDialogFooter>
+        </form>
+      </AlertDialogContent>
+    </AlertDialog>
   )
 }
 
@@ -520,18 +737,7 @@ function RunMobileCard({ r, destName, onContents }: { r: RunView; destName: (id:
       </div>
       <PipelineSteps steps={steps} compact />
       {r.error && <p className="text-danger text-xs break-words">{r.error}</p>}
-      <div className="flex flex-wrap gap-1">
-        {r.copies.map((c) => (
-          <EntityChip
-            key={c.destination_id}
-            kind="destination"
-            name={destName(c.destination_id)}
-            status={c.status === 'ok' && !c.deleted ? 'success' : c.status === 'failed' ? 'danger' : 'neutral'}
-            size="sm"
-            className={c.deleted ? 'text-muted-foreground line-through' : ''}
-          />
-        ))}
-      </div>
+      <StoredCell r={r} destName={destName} />
       {(r.status === 'ok' || r.status === 'partial') && (
         <Button size="sm" variant="outline" className="self-start" onClick={onContents}>
           <ListTree /> Contents
@@ -562,8 +768,32 @@ function RestoresTable({ data }: { data: Data }) {
   )
 }
 
-const DEST_KIND: Record<string, string> = { s3: 'S3', r2: 'R2', local: 'Local disk' }
+const DEST_KIND: Record<string, string> = { s3: 'S3-compatible bucket', r2: 'Cloudflare R2', local: 'Local disk' }
 
+/** A few words for the line between the two nodes; the full sentence lives in the facts below. */
+const MODE_SHORT: Record<string, string> = {
+  replaceAll: 'replaces everything',
+  replace: 'replaces matching tables',
+  append: 'adds documents',
+  requireEmpty: 'into an empty instance',
+}
+
+const kindTag = (kind: 'self_hosted' | 'cloud' | null, type: string | null): NodeTag[] =>
+  kind === 'cloud' ? [{ label: `Convex Cloud${type ? ` · ${type}` : ''}`, icon: Cloud }] : kind === 'self_hosted' ? [{ label: 'Self-hosted', icon: Server }] : []
+
+function Fact({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
+  return (
+    <div className={cn('min-w-0', className)}>
+      <dt className="text-muted-foreground text-xs">{label}</dt>
+      <dd className="mt-1 text-sm">{children}</dd>
+    </div>
+  )
+}
+
+/**
+ * One restore, answering in order: what kind was it (a rollback of the same instance, or a copy
+ * into another one), from which backup into which server, how much of it, and how it went.
+ */
 function RestoreCard({ r }: { r: Data['restores'][number] }) {
   const [open, setOpen] = useState(r.status === 'running')
   useEffect(() => {
@@ -572,28 +802,34 @@ function RestoreCard({ r }: { r: Data['restores'][number] }) {
   const tables = r.tables ? (JSON.parse(r.tables) as string[]) : null
   const source = r.source_name ?? 'Deleted instance'
   const running = r.status === 'running'
-  const edgeStatus: DotStatus = running ? 'running' : r.status === 'failed' ? 'danger' : 'success'
+  const failed = r.status === 'failed'
+  const edgeStatus: DotStatus = running ? 'running' : failed ? 'danger' : 'success'
+  // Same instance on both ends = going back in time; different ends = cloning data somewhere else.
+  const inPlace = Boolean(r.source_instance_id && r.target_instance_id && r.source_instance_id === r.target_instance_id)
+  const crossInstance = Boolean(r.source_instance_id && r.target_instance_id && !inPlace)
+  const KindIcon = inPlace ? Undo2 : Copy
+  const kind = inPlace ? 'Rollback' : crossInstance ? 'Copy to another instance' : 'Restore'
+  const verb = running ? (inPlace ? 'Rolling' : 'Copying') : failed ? 'Tried to' : inPlace ? 'Rolled' : 'Copied'
+  const backupDate = r.backup_at ? formatDate(r.backup_at) : 'a deleted backup'
+  const headline = inPlace
+    ? `${verb}${failed ? ' roll' : ''} ${r.target_name} back to its backup of ${backupDate}`
+    : `${verb}${failed ? ' copy' : ''} ${source}’s backup of ${backupDate} into ${r.target_name}`
+  const mode = MODES[r.mode as keyof typeof MODES]
+  const files = tables ? (r.include_files === 1 ? ' and stored files' : r.include_files === 0 ? ', no stored files' : '') : r.include_files === 0 ? ' — without stored files' : ''
 
   return (
-    <Card className="gap-0 py-0">
-      {/* Restore lineage (DESIGN.md §5.1/§5.5: NodeCard pair + Edge, "source backup → target instance"). */}
-      <div className="flex flex-col gap-4 p-4 lg:flex-row lg:items-center">
-        <div className="flex min-w-0 flex-1 flex-col items-center gap-2 sm:flex-row">
-          <NodeCard kind="run" title={source} subtitle={r.backup_at ? `Backup ${formatDate(r.backup_at)}` : undefined} status="neutral" />
-          <div className="flex flex-1 flex-col items-center gap-1">
-            {running && <Badge variant="outline" className="gap-1 text-running"><StatusDot status="running" size="sm" /> live</Badge>}
-            {!running && r.finished_at && <span className="text-muted-foreground font-mono text-[11px]">{duration(r.started_at, r.finished_at)}</span>}
-            <div className="relative h-0 w-full min-w-10">
-              <div className={cn('absolute inset-x-0 top-0 h-px', running ? 'edge-dash-flow border-t border-dashed border-running' : r.status === 'failed' ? 'bg-danger' : 'bg-success')} />
-            </div>
+    <Card className={cn('gap-0 py-0', failed && 'border-danger/40')}>
+      <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-2 px-4 pt-4">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="outline" className="gap-1"><KindIcon className="size-3" /> {kind}</Badge>
+            {tables ? <Badge variant="secondary">{tables.length} table{tables.length === 1 ? '' : 's'} only</Badge> : <Badge variant="secondary">Full backup</Badge>}
+            {r.scrubbed ? <Badge variant="outline" className="gap-1"><EyeOff className="size-3" /> {r.status === 'ok' ? 'Personal data scrubbed' : 'Scrubbing requested'}</Badge> : null}
           </div>
-          <NodeCard kind="instance" title={r.target_name} subtitle={r.target_url ?? undefined} status={edgeStatus} />
+          <p className="mt-2 text-sm font-medium">{headline}</p>
         </div>
-        <div className="flex shrink-0 flex-col gap-1 lg:w-56 lg:items-end lg:text-right">
-          <div className="flex items-center gap-2 lg:justify-end">
-            <RunStatus status={r.status === 'ok' ? 'ok' : r.status === 'failed' ? 'failed' : 'running'} label={r.status === 'ok' ? 'Succeeded' : r.status === 'failed' ? 'Failed' : 'Running'} />
-            {r.rows_written != null && <span className="text-muted-foreground text-xs">{r.rows_written.toLocaleString()} documents</span>}
-          </div>
+        <div className="flex shrink-0 flex-col gap-0.5 sm:items-end sm:text-right">
+          <RunStatus status={r.status === 'ok' ? 'ok' : failed ? 'failed' : 'running'} label={r.status === 'ok' ? 'Succeeded' : failed ? 'Failed' : 'Running'} />
           <div className="text-muted-foreground text-xs">
             <Tooltip>
               <TooltipTrigger asChild>
@@ -601,35 +837,99 @@ function RestoreCard({ r }: { r: Data['restores'][number] }) {
               </TooltipTrigger>
               <TooltipContent>{formatDate(r.started_at)}</TooltipContent>
             </Tooltip>
-            {r.finished_at && <> · took {duration(r.started_at, r.finished_at)}</>}
+            {' '}by {r.actor}
           </div>
-          <div className="text-muted-foreground truncate text-xs">by {r.actor}</div>
-          <Button variant="ghost" size="sm" className="-mr-2 h-7 gap-1.5 self-start text-xs lg:self-end" onClick={() => setOpen((o) => !o)}>
-            <SquareTerminal className="size-3.5" />
-            {open ? 'Hide log' : 'Show log'}
-            <ChevronDown className={`size-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
-          </Button>
         </div>
       </div>
-      {(tables || r.scrubbed || r.error || r.destination_name) && (
-        <div className="flex flex-col gap-1.5 border-t px-4 py-2">
-          <div className="text-muted-foreground flex items-center gap-1.5 text-xs">
-            <span>From</span>
-            <EntityChip kind="destination" name={r.destination_name ?? 'Deleted destination'} meta={r.destination_kind ? (DEST_KIND[r.destination_kind] ?? r.destination_kind) : undefined} size="sm" />
-            {r.mode && <span>· {MODES[r.mode as keyof typeof MODES]?.label ?? r.mode}</span>}
+
+      {/* Restore lineage (DESIGN.md §5.1/§5.5: NodeCard pair + Edge, "source backup → target instance"). */}
+      <div className="flex flex-col items-stretch gap-2 p-4 md:flex-row md:items-center">
+        <div className="md:w-72 md:shrink-0">
+          <div className="text-muted-foreground mb-1.5 text-xs">From this backup</div>
+          <NodeCard
+            kind="run"
+            title={source}
+            subtitle={r.backup_at ? `Backup · ${formatDate(r.backup_at)}` : 'Backup no longer on record'}
+            subtitleMono={false}
+            tags={[
+              ...kindTag(r.source_kind, r.source_deployment_type),
+              ...(r.backup_bytes != null ? [{ label: formatBytes(r.backup_bytes) }] : []),
+              ...(r.backup_encrypted ? [{ label: 'Encrypted', icon: Lock }] : []),
+            ]}
+            className="w-full"
+          />
+        </div>
+        <div className="flex min-w-24 flex-1 flex-col items-center gap-1 md:pt-5">
+          <span className={cn('font-mono text-[11px]', running ? 'text-running' : 'text-muted-foreground')}>
+            {running ? 'restoring now' : (MODE_SHORT[r.mode] ?? r.mode)}
+          </span>
+          <div className="flex w-full items-center" aria-hidden>
+            <div className={cn('h-px flex-1', running ? 'border-running border-t border-dashed' : failed ? 'bg-danger' : 'bg-success')} />
+            <div className={cn('size-0 border-y-4 border-l-[7px] border-y-transparent', running ? 'border-l-running' : failed ? 'border-l-danger' : 'border-l-success')} />
           </div>
-          {Boolean(tables || r.scrubbed) && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {tables && <span className="text-muted-foreground text-xs">Tables:</span>}
-              {tables?.map((t) => (
+          <span className="text-muted-foreground font-mono text-[11px]">
+            {r.finished_at ? `took ${duration(r.started_at, r.finished_at)}` : running ? `${duration(r.started_at, Date.now())} so far` : ''}
+          </span>
+        </div>
+        <div className="md:w-72 md:shrink-0">
+          <div className="text-muted-foreground mb-1.5 text-xs">Into this instance</div>
+          <NodeCard
+            kind="instance"
+            title={r.target_name}
+            subtitle={r.target_url ? hostOf(r.target_url) : 'Instance deleted since'}
+            subtitleMono={Boolean(r.target_url)}
+            tags={kindTag(r.target_kind, r.target_deployment_type)}
+            status={edgeStatus}
+            className="w-full"
+          />
+        </div>
+      </div>
+
+      <dl className="grid gap-x-6 gap-y-4 border-t px-4 py-4 sm:grid-cols-2 xl:grid-cols-4">
+        <Fact label={r.status === 'ok' ? 'What was restored' : running ? 'What is being restored' : 'What was requested'}>
+          {tables ? (
+            <div className="flex flex-wrap items-center gap-1">
+              {tables.map((t) => (
                 <Badge key={t} variant="secondary" className="font-mono text-[11px]">{t}</Badge>
               ))}
-              {r.scrubbed ? <Badge variant="outline" className="gap-1"><EyeOff className="size-3" /> scrubbed</Badge> : null}
+              {files && <span className="text-muted-foreground text-xs">{files.replace(/^,? ?(and )?/, '+ ')}</span>}
             </div>
+          ) : (
+            <>
+              Every table{r.include_files === 1 ? ' and stored file' : ''} in the backup{files}
+              {r.include_files == null && <p className="text-muted-foreground mt-0.5 text-xs">Whether stored files were included wasn’t recorded for this restore.</p>}
+            </>
           )}
-          {r.error && <p className="text-danger text-xs break-words">{r.error}</p>}
-        </div>
-      )}
+        </Fact>
+        <Fact label={r.status === 'ok' ? 'How existing data was treated' : 'Restore mode'}>
+          {mode?.label ?? r.mode}
+          {mode && <p className="text-muted-foreground mt-0.5 text-xs">{mode.hint}</p>}
+        </Fact>
+        <Fact label="Backup file read from">
+          <EntityChip kind="destination" name={r.destination_name ?? 'Deleted destination'} meta={r.destination_kind ? (DEST_KIND[r.destination_kind] ?? r.destination_kind) : undefined} size="sm" className="max-w-full" />
+          <p className="text-muted-foreground mt-1 truncate font-mono text-xs" title={r.object_key}>{r.object_key}</p>
+        </Fact>
+        <Fact label="Result">
+          {running ? (
+            <span className="flex items-center gap-1.5"><StatusDot status="running" size="sm" /> In progress — follow the log below</span>
+          ) : failed ? (
+            <span className="text-danger break-words">{r.error ?? 'Failed'}</span>
+          ) : (
+            <>
+              {r.rows_written != null ? <><span className="font-mono tabular-nums">{r.rows_written.toLocaleString()}</span> documents written</> : 'Completed'}
+              {r.finished_at && <p className="text-muted-foreground mt-0.5 text-xs">Finished {formatDate(r.finished_at)}</p>}
+            </>
+          )}
+        </Fact>
+      </dl>
+
+      <div className="border-t px-2 py-1.5">
+        <Button variant="ghost" size="sm" className="h-7 gap-1.5 text-xs" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+          <SquareTerminal className="size-3.5" />
+          {open ? 'Hide log' : 'Show log'}
+          <ChevronDown className={`size-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
+        </Button>
+      </div>
       {open && (
         <div className="border-t p-3">
           <RestoreTerminal

@@ -97,10 +97,10 @@ export function startRestore(req: RestoreRequest): string {
   const id = randomUUID()
   db()
     .prepare(
-      `INSERT INTO restores (id, workspace_id, run_id, destination_id, object_key, target_instance_id, target_name, mode, actor, status, started_at, tables, scrubbed)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)`,
+      `INSERT INTO restores (id, workspace_id, run_id, destination_id, object_key, target_instance_id, target_name, mode, actor, status, started_at, tables, scrubbed, include_files)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)`,
     )
-    .run(id, req.workspaceId, req.runId, req.destinationId, copy.object_key, target.id, target.name, mode, req.actor, Date.now(), partial ? JSON.stringify(req.tables) : null, req.scrub ? 1 : 0)
+    .run(id, req.workspaceId, req.runId, req.destinationId, copy.object_key, target.id, target.name, mode, req.actor, Date.now(), partial ? JSON.stringify(req.tables) : null, req.scrub ? 1 : 0, partial ? (req.includeFiles ? 1 : 0) : req.includeFiles === false ? 0 : 1)
   audit(req.workspaceId, req.actor, 'restore.started', { id, ...req, confirm: undefined, key: copy.object_key, target: target.name })
   restoring.add(target.id)
   const log = restoreLogger(id)

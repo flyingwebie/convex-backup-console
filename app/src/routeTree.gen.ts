@@ -31,6 +31,7 @@ import { Route as AppWorkspaceRouteImport } from './routes/_app/workspace'
 import { Route as ApiAuditDotcsvRouteImport } from './routes/api/audit[.]csv'
 import { Route as ApiDownloadRouteImport } from './routes/api/download'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
+import { Route as ApiRunFileRouteImport } from './routes/api/run-file'
 import { Route as InviteIdRouteImport } from './routes/invite/$id'
 import { Route as AppEmailsIndexRouteImport } from './routes/_app/emails.index'
 import { Route as AppEmailsTypeRouteImport } from './routes/_app/emails.$type'
@@ -152,6 +153,11 @@ const ApiHealthRoute = ApiHealthRouteImport.update({
   path: '/api/health',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiRunFileRoute = ApiRunFileRouteImport.update({
+  id: '/api/run-file',
+  path: '/api/run-file',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const InviteIdRoute = InviteIdRouteImport.update({
   id: '/invite/$id',
   path: '/invite/$id',
@@ -230,6 +236,7 @@ export interface FileRoutesByFullPath {
   '/api/audit.csv': typeof ApiAuditDotcsvRoute
   '/api/download': typeof ApiDownloadRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/run-file': typeof ApiRunFileRoute
   '/invite/$id': typeof InviteIdRoute
   '/emails/$type': typeof AppEmailsTypeRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
@@ -263,6 +270,7 @@ export interface FileRoutesByTo {
   '/api/audit.csv': typeof ApiAuditDotcsvRoute
   '/api/download': typeof ApiDownloadRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/run-file': typeof ApiRunFileRoute
   '/invite/$id': typeof InviteIdRoute
   '/': typeof AppIndexRoute
   '/emails/$type': typeof AppEmailsTypeRoute
@@ -299,6 +307,7 @@ export interface FileRoutesById {
   '/api/audit.csv': typeof ApiAuditDotcsvRoute
   '/api/download': typeof ApiDownloadRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/run-file': typeof ApiRunFileRoute
   '/invite/$id': typeof InviteIdRoute
   '/_app/': typeof AppIndexRoute
   '/_app/emails/$type': typeof AppEmailsTypeRoute
@@ -336,6 +345,7 @@ export interface FileRouteTypes {
     | '/api/audit.csv'
     | '/api/download'
     | '/api/health'
+    | '/api/run-file'
     | '/invite/$id'
     | '/emails/$type'
     | '/api/auth/$'
@@ -369,6 +379,7 @@ export interface FileRouteTypes {
     | '/api/audit.csv'
     | '/api/download'
     | '/api/health'
+    | '/api/run-file'
     | '/invite/$id'
     | '/'
     | '/emails/$type'
@@ -404,6 +415,7 @@ export interface FileRouteTypes {
     | '/api/audit.csv'
     | '/api/download'
     | '/api/health'
+    | '/api/run-file'
     | '/invite/$id'
     | '/_app/'
     | '/_app/emails/$type'
@@ -428,6 +440,7 @@ export interface RootRouteChildren {
   ApiAuditDotcsvRoute: typeof ApiAuditDotcsvRoute
   ApiDownloadRoute: typeof ApiDownloadRoute
   ApiHealthRoute: typeof ApiHealthRoute
+  ApiRunFileRoute: typeof ApiRunFileRoute
   InviteIdRoute: typeof InviteIdRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiLogoIdRoute: typeof ApiLogoIdRoute
@@ -595,6 +608,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiHealthRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/run-file': {
+      id: '/api/run-file'
+      path: '/api/run-file'
+      fullPath: '/api/run-file'
+      preLoaderRoute: typeof ApiRunFileRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/invite/$id': {
       id: '/invite/$id'
       path: '/invite/$id'
@@ -723,6 +743,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiAuditDotcsvRoute: ApiAuditDotcsvRoute,
   ApiDownloadRoute: ApiDownloadRoute,
   ApiHealthRoute: ApiHealthRoute,
+  ApiRunFileRoute: ApiRunFileRoute,
   InviteIdRoute: InviteIdRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiLogoIdRoute: ApiLogoIdRoute,

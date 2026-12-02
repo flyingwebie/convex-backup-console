@@ -57,7 +57,7 @@ export const getOverviewTopology = createServerFn({ method: 'GET' }).handler(asy
       from: job.instance_id,
       to: job.id,
       health: !lastRun ? 'inactive' : lastRun.status === 'running' ? 'running' : lastRun.status === 'failed' ? 'danger' : 'success',
-      label: !lastRun ? undefined : lastRun.status === 'running' ? 'live' : shortTimeAgo(lastRun.started_at),
+      label: !lastRun ? 'never ran' : lastRun.status === 'running' ? 'running now' : `${lastRun.status === 'failed' ? 'failed' : 'ran'} ${shortTimeAgo(lastRun.started_at)}`,
     })
 
     const destinationIds = job.destination_ids ? job.destination_ids.split(',') : []
@@ -74,7 +74,7 @@ export const getOverviewTopology = createServerFn({ method: 'GET' }).handler(asy
         from: job.id,
         to: destinationId,
         health: !lastCopy ? 'inactive' : lastCopy.run_status === 'running' ? 'running' : lastCopy.copy_status === 'ok' ? 'success' : 'danger',
-        label: !lastCopy ? undefined : lastCopy.run_status === 'running' ? 'live' : shortTimeAgo(lastCopy.started_at),
+        label: !lastCopy ? 'nothing stored' : `${lastCopy.copy_status === 'ok' ? 'stored' : 'failed'} ${shortTimeAgo(lastCopy.started_at)}`,
       })
     }
   }

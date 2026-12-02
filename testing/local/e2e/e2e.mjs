@@ -611,10 +611,11 @@ try {
   await page.getByRole('link', { name: 'Runs & restores' }).click()
   await page.getByRole('button', { name: 'Contents' }).first().click()
   const sheet = page.getByRole('dialog')
+  await sheet.getByText('Change is measured against the backup of').waitFor()
+  await sheet.getByRole('button', { name: /^All tables/ }).click() // unchanged tables sit behind this toggle
   await sheet.getByRole('cell', { name: 'notes', exact: true }).waitFor()
-  await sheet.getByText('Changes compared with the backup of').waitFor()
   const sheetText = await sheet.innerText()
-  if (!/500/.test(sheetText) || !/20\s*\n?\s*files/.test(sheetText)) throw new Error('Manifest numbers missing')
+  if (!/500/.test(sheetText) || !/20\s*\n?\s*stored files/.test(sheetText)) throw new Error('Manifest numbers missing')
   await shot('24-contents')
   await page.keyboard.press('Escape')
   ok('backup contents: 2 tables, 500 notes, 20 files, compared with the previous backup')
