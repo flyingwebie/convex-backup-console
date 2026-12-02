@@ -62,7 +62,7 @@ function cronInWords(cron: string) {
   const [min, hour, dom, month, dow, ...rest] = cron.trim().split(/\s+/)
   if (rest.length || month !== '*' || !/^\d+$/.test(min ?? '')) return null
   const everyHours = /^\*\/(\d+)$/.exec(hour ?? '')
-  if (everyHours && min === '0' && dom === '*' && dow === '*') return `Every ${everyHours[1]} hours`
+  if (everyHours && min === '0' && dom === '*' && dow === '*' && Number(everyHours[1]) > 0 && 24 % Number(everyHours[1]) === 0) return `Every ${everyHours[1]} hours`
   if (!/^\d+$/.test(hour ?? '')) return null
   const at = `${hour.padStart(2, '0')}:${min.padStart(2, '0')}`
   if (dom === '*' && dow === '*') return `Daily at ${at}`

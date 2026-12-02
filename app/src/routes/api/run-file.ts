@@ -1,5 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { Readable } from 'node:stream'
+import { pipeline, Readable } from 'node:stream'
 import sharp from 'sharp'
 import { openArchiveFile } from '~/server/archive.server'
 import { requireWorkspace } from '~/server/workspace.server'
@@ -46,8 +46,9 @@ export const Route = createFileRoute('/api/run-file')({
             file.stream.destroy()
             return new Response('No thumbnail for this type', { status: 415 })
           }
-          const resized = file.stream.pipe(sharp({ limitInputPixels: 80_000_000, failOn: 'none' }).rotate().resize(360, 360, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 72 }))
-          file.stream.on('error', (e) => resized.destroy(e))
+          // pipeline (not pipe): a rejected image or an aborted request must also destroy the zip entry
+          // stream, or the archive file can never be closed.
+          const resized = pipeline(file.stream, sharp({ limitInputPixels: 80_000_000, failOn: 'none' }).rotate().resize(360, 360, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 72 }), () => {})
           return new Response(Readable.toWeb(resized) as ReadableStream, { headers: { ...headers, 'Content-Type': 'image/webp' } })
         }
 

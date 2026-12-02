@@ -161,7 +161,7 @@ function Runs() {
         r.started_at >= from &&
         r.started_at < to &&
         (status === 'all' || r.status === status) &&
-        (kept === 'all' || (storageOf(r).state === 'stored') === (kept === 'stored')) &&
+        (kept === 'all' || (kept === 'stored' ? storageOf(r).state === 'stored' : ['removed', 'none'].includes(storageOf(r).state))) &&
         (instance === 'all' || (r.instance_id ?? 'deleted') === instance) &&
         (!q ||
           [r.instance_name, r.job_name, r.trigger, r.error ?? '', r.status, ...r.copies.map((c) => destName(c.destination_id))]
@@ -185,13 +185,15 @@ function Runs() {
   const tally = useMemo(() => {
     let stored = 0
     let bytes = 0
+    let gone = 0
     for (const r of runs) {
       const st = storageOf(r)
+      if (st.state === 'removed' || st.state === 'none') gone++
       if (st.state !== 'stored') continue
       stored++
       bytes += (r.bytes ?? 0) * st.stored.length
     }
-    return { stored, bytes, gone: runs.filter((r) => r.status !== 'running').length - stored }
+    return { stored, bytes, gone }
   }, [runs])
   const selectable = useMemo(() => runs.filter((r) => r.status !== 'running'), [runs])
   // Selection follows the data: a run that was deleted (here or elsewhere) drops out of it.
@@ -571,6 +573,7 @@ function StoredCell({ r, destName }: { r: RunView; destName: (id: string) => str
   }
   if (store.state === 'removed') {
     return (
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
       <Tooltip>
         <TooltipTrigger asChild>
           <span className="text-muted-foreground inline-flex flex-col text-xs">
@@ -584,6 +587,8 @@ function StoredCell({ r, destName }: { r: RunView; destName: (id: string) => str
           and its recorded contents remain as history.
         </TooltipContent>
       </Tooltip>
+      {failedChips}
+      </div>
     )
   }
   return (
@@ -621,11 +626,14 @@ function SelectionBar({ picked, onClear, onDelete }: { picked: RunView[]; onClea
 }
 
 /** One confirmation for many backups: says exactly what goes (files vs. history) and asks to type DELETE. */
-function BulkDeleteDialog({ runs, destName, onClose, onDone }: { runs: RunView[]; destName: (id: string) => string; onClose: () => void; onDone: (failedIds: string[]) => void }) {
+function BulkDeleteDialog({ runs: live, destName, onClose, onDone }: { runs: RunView[]; destName: (id: string) => string; onClose: () => void; onDone: (failedIds: string[]) => void }) {
   const del = useServerFn(deleteRuns)
   const { run, pending } = useAction()
   const [confirm, setConfirm] = useState('')
-  const sum = bulkSummary(runs)
+  // What the dialog describes is fixed when it opens: a refresh, or an Object Lock expiring while it
+  // is open, must not change what the typed DELETE applies to.
+  const [runs] = useState(live)
+  const [sum] = useState(() => bulkSummary(live))
   const deletable = runs.filter((r) => !sum.locked.includes(r))
   const destinations = [...new Set(sum.withFiles.filter((r) => !sum.locked.includes(r)).flatMap((r) => storageOf(r).stored.map((c) => destName(c.destination_id))))]
   const oldest = Math.min(...runs.map((r) => r.started_at))
@@ -639,7 +647,23 @@ function BulkDeleteDialog({ runs, destName, onClose, onDone }: { runs: RunView[]
           onSubmit={async (e) => {
             e.preventDefault()
             if (confirm !== 'DELETE' || deletable.length === 0) return
-            const res = await run(() => del({ data: { ids: deletable.map((r) => r.id), confirm: 'DELETE' } }), {
+            const res = await run(async () => {
+              // The server takes at most 500 ids per call; a large selection goes in batches.
+              const total = { deleted: 0, failed: [] as { id: string; error: string }[] }
+              const ids = deletable.map((r) => r.id)
+              for (let i = 0; i < ids.length; i += 500) {
+                const batch = ids.slice(i, i + 500)
+                try {
+                  const part = await del({ data: { ids: batch, confirm: 'DELETE' } })
+                  total.deleted += part.deleted
+                  total.failed.push(...part.failed)
+                } catch (err) {
+                  const error = err instanceof Error ? err.message : String(err)
+                  total.failed.push(...batch.map((id) => ({ id, error })))
+                }
+              }
+              return total
+            }, {
               success: (r) => `${r.deleted} backup${r.deleted === 1 ? '' : 's'} deleted`,
             })
             if (!res) return
@@ -800,7 +824,7 @@ function RestoreCard({ r }: { r: Data['restores'][number] }) {
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="outline" className="gap-1"><KindIcon className="size-3" /> {kind}</Badge>
             {tables ? <Badge variant="secondary">{tables.length} table{tables.length === 1 ? '' : 's'} only</Badge> : <Badge variant="secondary">Full backup</Badge>}
-            {r.scrubbed ? <Badge variant="outline" className="gap-1"><EyeOff className="size-3" /> Personal data scrubbed</Badge> : null}
+            {r.scrubbed ? <Badge variant="outline" className="gap-1"><EyeOff className="size-3" /> {r.status === 'ok' ? 'Personal data scrubbed' : 'Scrubbing requested'}</Badge> : null}
           </div>
           <p className="mt-2 text-sm font-medium">{headline}</p>
         </div>
@@ -862,7 +886,7 @@ function RestoreCard({ r }: { r: Data['restores'][number] }) {
       </div>
 
       <dl className="grid gap-x-6 gap-y-4 border-t px-4 py-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Fact label="What was restored">
+        <Fact label={r.status === 'ok' ? 'What was restored' : running ? 'What is being restored' : 'What was requested'}>
           {tables ? (
             <div className="flex flex-wrap items-center gap-1">
               {tables.map((t) => (
@@ -871,10 +895,13 @@ function RestoreCard({ r }: { r: Data['restores'][number] }) {
               {files && <span className="text-muted-foreground text-xs">{files.replace(/^,? ?(and )?/, '+ ')}</span>}
             </div>
           ) : (
-            <>Every table{r.include_files === 0 ? '' : ' and stored file'} in the backup{files}</>
+            <>
+              Every table{r.include_files === 1 ? ' and stored file' : ''} in the backup{files}
+              {r.include_files == null && <p className="text-muted-foreground mt-0.5 text-xs">Whether stored files were included wasn’t recorded for this restore.</p>}
+            </>
           )}
         </Fact>
-        <Fact label="How existing data was treated">
+        <Fact label={r.status === 'ok' ? 'How existing data was treated' : 'Restore mode'}>
           {mode?.label ?? r.mode}
           {mode && <p className="text-muted-foreground mt-0.5 text-xs">{mode.hint}</p>}
         </Fact>

@@ -12,7 +12,8 @@ const STAGE_VERB: Record<string, string> = { export: 'Exporting', compress: 'Com
 
 export function activeStageLabel(stages: Stages | null | undefined) {
   const active = stages?.find((s) => s.status === 'active')
-  return active ? STAGE_VERB[active.id] : 'Starting'
+  // Between stages (checksumming before the upload, say) nothing is active, but it has long since started.
+  return active ? STAGE_VERB[active.id] : stages?.length ? 'Working' : 'Starting'
 }
 
 /** Real per-stage timings recorded by backup.server.ts (`runs.stages`), with real durations ("12.4s"). */

@@ -20,7 +20,8 @@ import {
   Search,
   TriangleAlert,
 } from 'lucide-react'
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { isArchiveClosed } from '~/lib/archive'
 import { Badge } from '~/components/ui/badge'
 import { Button } from '~/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '~/components/ui/dialog'
@@ -41,7 +42,7 @@ import type { ArchiveFile, ArchiveStatus, FileGroup } from '~/server/archive.ser
 import { getRunContents, inspectRun, type RunView } from '~/server/fns'
 
 type Contents = Awaited<ReturnType<typeof getRunContents>>
-type Destination = { id: string; name: string }
+type Destination = { id: string; name: string; kind?: string }
 
 function Delta({ now, before }: { now: number; before: number | undefined }) {
   if (before === undefined) return <Badge variant="secondary">new</Badge>
@@ -62,6 +63,9 @@ function useArchive(runId: string | null, enabled: boolean) {
   const open = useServerFn(openRunArchive)
   const get = useServerFn(getRunArchive)
   const [status, setStatus] = useState<ArchiveStatus>({ state: 'closed' })
+  // Answers for a run the sheet has since moved away from must not land on the current one.
+  const current = useRef(runId)
+  current.current = runId
 
   useEffect(() => {
     setStatus({ state: 'closed' })
@@ -76,19 +80,26 @@ function useArchive(runId: string | null, enabled: boolean) {
 
   useEffect(() => {
     if (status.state !== 'preparing' || !runId) return
-    const t = setInterval(() => void get({ data: { id: runId } }).then(setStatus, () => {}), 1000)
-    return () => clearInterval(t)
+    let alive = true
+    const t = setInterval(() => void get({ data: { id: runId } }).then((s) => alive && setStatus(s), () => {}), 1000)
+    return () => {
+      alive = false
+      clearInterval(t)
+    }
   }, [status.state, runId])
 
   async function start() {
     if (!runId) return
     try {
-      setStatus(await open({ data: { id: runId } }))
+      const s = await open({ data: { id: runId } })
+      if (current.current === runId) setStatus(s)
     } catch (err) {
-      setStatus({ state: 'error', error: err instanceof Error ? err.message : String(err) })
+      if (current.current === runId) setStatus({ state: 'error', error: err instanceof Error ? err.message : String(err) })
     }
   }
-  return { status, start }
+  /** The server closed the archive (idle, evicted, backup removed): back to the "Open archive" gate. */
+  const closed = () => setStatus({ state: 'closed' })
+  return { status, start, closed }
 }
 
 type Archive = ReturnType<typeof useArchive>
@@ -162,7 +173,8 @@ export function RunContents({ run, destinations = [], onClose }: { run: RunView 
   const destName = (id: string) => destinations.find((d) => d.id === id)?.name ?? 'a deleted destination'
   const stored = run?.copies.filter((c) => c.status === 'ok' && !c.deleted) ?? []
   // The archive is read from a local disk copy when there is one (same choice the server makes).
-  const source = stored.length ? destName(stored[0].destination_id) : null
+  const sourceCopy = stored.find((c) => destinations.find((d) => d.id === c.destination_id)?.kind === 'local') ?? stored[0]
+  const source = sourceCopy ? destName(sourceCopy.destination_id) : null
 
   return (
     <Sheet open={run !== null} onOpenChange={(o) => !o && onClose()}>
@@ -238,7 +250,7 @@ export function RunContents({ run, destinations = [], onClose }: { run: RunView 
                   {m.files.count === 0 ? (
                     <Note>This backup has no stored files — either the instance has none, or the job backs up the database only.</Note>
                   ) : archive.status.state === 'ready' ? (
-                    <FilesTab runId={run.id} />
+                    <FilesTab runId={run.id} onClosed={archive.closed} />
                   ) : (
                     <ArchiveGate archive={archive} run={run} source={source} what="browse and preview its files" />
                   )}
@@ -376,7 +388,7 @@ function TablesTab({ run, data, archive, source }: { run: RunView; data: Content
                   <TableRow className="hover:bg-transparent">
                     <TableCell colSpan={columns} className="bg-muted/30 p-4 whitespace-normal">
                       {archive.status.state === 'ready' ? (
-                        <Documents runId={run.id} table={t.name} total={t.rows} />
+                        <Documents runId={run.id} table={t.name} total={t.rows} onClosed={archive.closed} />
                       ) : (
                         <ArchiveGate archive={archive} run={run} source={source} what={`read documents from ${t.name}`} />
                       )}
@@ -418,24 +430,29 @@ function pretty(json: string) {
 }
 
 /** The first documents of one table, read straight from the archive's `documents.jsonl`. */
-function Documents({ runId, table, total }: { runId: string; table: string; total: number }) {
+function Documents({ runId, table, total, onClosed }: { runId: string; table: string; total: number; onClosed: () => void }) {
   const load = useServerFn(getRunDocuments)
   const [docs, setDocs] = useState<{ json: string; truncated: boolean }[]>([])
   const [more, setMore] = useState(false)
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
+  const seq = useRef(0)
   async function page(offset: number) {
+    const mine = ++seq.current
     setBusy(true)
+    setError(null)
     try {
       const r = await load({ data: { id: runId, table, offset } })
+      if (mine !== seq.current) return
       setDocs((d) => (offset === 0 ? r.docs : [...d, ...r.docs]))
       setMore(r.more)
-      setError(null)
     } catch (err) {
+      if (mine !== seq.current) return
+      if (isArchiveClosed(err)) return onClosed()
       setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setBusy(false)
+      if (mine === seq.current) setBusy(false)
     }
   }
   useEffect(() => {
@@ -443,7 +460,6 @@ function Documents({ runId, table, total }: { runId: string; table: string; tota
     void page(0)
   }, [runId, table])
 
-  if (error) return <p className="text-danger text-sm">{error}</p>
   if (busy && docs.length === 0) return <div className="space-y-2">{Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-16 w-full" />)}</div>
   return (
     <div className="space-y-2">
@@ -458,9 +474,10 @@ function Documents({ runId, table, total }: { runId: string; table: string; tota
           </pre>
         ))}
       </div>
-      {more && (
+      {error && <p className="text-danger text-sm">{error}</p>}
+      {(more || error) && (
         <Button size="sm" variant="outline" disabled={busy} onClick={() => page(docs.length)}>
-          {busy ? 'Loading…' : 'Load 20 more'}
+          {busy ? 'Loading…' : error ? 'Try again' : 'Load 20 more'}
         </Button>
       )}
     </div>
@@ -502,7 +519,7 @@ const shortType = (type: string) => {
 
 type Page = Awaited<ReturnType<typeof getRunFiles>>
 
-function FilesTab({ runId }: { runId: string }) {
+function FilesTab({ runId, onClosed }: { runId: string; onClosed: () => void }) {
   const load = useServerFn(getRunFiles)
   const [group, setGroup] = useState<FileGroup | 'all'>('all')
   const [query, setQuery] = useState('')
@@ -512,17 +529,25 @@ function FilesTab({ runId }: { runId: string }) {
   const [error, setError] = useState<string | null>(null)
   const [viewing, setViewing] = useState<number | null>(null)
 
+  const seq = useRef(0)
+  const [failedAt, setFailedAt] = useState(0)
   async function fetchPage(offset: number) {
+    // Only the newest request may land: a slow answer for an older filter must not overwrite or extend the list.
+    const mine = ++seq.current
     setBusy(true)
+    setError(null)
     try {
       const r = await load({ data: { id: runId, group: group === 'all' ? undefined : group, query: query || undefined, offset, limit: 60 } })
+      if (mine !== seq.current) return
       setPage(r)
       setItems((old) => (offset === 0 ? r.items : [...old, ...r.items]))
-      setError(null)
     } catch (err) {
+      if (mine !== seq.current) return
+      if (isArchiveClosed(err)) return onClosed()
+      setFailedAt(offset)
       setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setBusy(false)
+      if (mine === seq.current) setBusy(false)
     }
   }
   useEffect(() => {
@@ -531,9 +556,14 @@ function FilesTab({ runId }: { runId: string }) {
     return () => clearTimeout(t)
   }, [runId, group, query])
 
-  if (error) return <Note>{error}</Note>
   return (
     <div className="space-y-3">
+      {error && (
+        <div className="flex flex-wrap items-center gap-3">
+          <Note>{error}</Note>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => fetchPage(failedAt)}>Try again</Button>
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex flex-wrap gap-1">
           {GROUPS.filter((g) => g.id === 'all' || !page || page.counts[g.id] > 0).map((g) => (
@@ -640,6 +670,8 @@ function FileViewer({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // In a player the arrows seek, in a field they move the caret — neither should change file.
+      if (e.target instanceof HTMLElement && e.target.closest('video, audio, input, textarea, select')) return
       if (e.key === 'ArrowLeft') onPrev?.()
       if (e.key === 'ArrowRight') onNext?.()
     }

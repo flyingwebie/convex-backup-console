@@ -1,3 +1,4 @@
+import { ARCHIVE_CLOSED } from '~/lib/archive'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
@@ -144,6 +145,15 @@ const STORAGE_FILE = /(?:^|\/)_storage\/([^/]+)$/
 /** Reads the central directory (no file contents) plus `_storage/documents.jsonl` for file metadata. */
 async function index(a: Archive) {
   const zip = await openZip(a.file)
+  try {
+    await indexZip(a, zip)
+  } catch (err) {
+    zip.close() // not yet reachable through `a.zip`, so nothing else would release the file
+    throw err
+  }
+}
+
+async function indexZip(a: Archive, zip: yauzl.ZipFile) {
   const entries = new Map<string, yauzl.Entry>()
   await new Promise<void>((resolve, reject) => {
     zip.on('entry', (e: yauzl.Entry) => {
@@ -191,10 +201,11 @@ async function index(a: Archive) {
 }
 
 async function prepare(a: Archive, copy: DestinationRow & { object_key: string }) {
-  await fs.promises.mkdir(browseDir(), { recursive: true })
   const part = `${a.file}.part`
+  let source: Readable | undefined
   try {
-    const source = await openDestination(copy).get(copy.object_key)
+    await fs.promises.mkdir(browseDir(), { recursive: true })
+    source = await openDestination(copy).get(copy.object_key)
     const meter = new Transform({
       transform(chunk: Buffer, _enc, cb) {
         a.bytes += chunk.length
@@ -203,6 +214,7 @@ async function prepare(a: Archive, copy: DestinationRow & { object_key: string }
     })
     const counted = source.pipe(meter)
     source.on('error', (e) => counted.destroy(e))
+    counted.on('close', () => source?.destroy())
     await pipeline(copy.object_key.endsWith('.age') ? await decryptStream(a.workspaceId, counted) : counted, fs.createWriteStream(part))
     await fs.promises.rename(part, a.file)
     await index(a)
@@ -211,8 +223,9 @@ async function prepare(a: Archive, copy: DestinationRow & { object_key: string }
   } catch (err) {
     a.state = 'error'
     a.error = err instanceof Error ? err.message : String(err)
-    await fs.promises.rm(part, { force: true })
-    await fs.promises.rm(a.file, { force: true })
+    source?.destroy()
+    await fs.promises.rm(part, { force: true }).catch(() => {})
+    await fs.promises.rm(a.file, { force: true }).catch(() => {})
   }
   // Dropped (run deleted, or evicted) while it was downloading.
   if (archives.get(a.runId) !== a) close(a)
@@ -273,15 +286,24 @@ export function openArchive(workspaceId: string, runId: string, actor: string): 
     total: run.bytes,
     lastUsed: Date.now(),
   }
-  archives.set(runId, a)
   audit(workspaceId, actor, 'backup.browsed', { runId, key: copy.object_key, destination: copy.name })
-  void prepare(a, copy)
+  archives.set(runId, a)
+  prepare(a, copy).catch((err) => {
+    a.state = 'error'
+    a.error = err instanceof Error ? err.message : String(err)
+  })
   return status(a)
 }
 
 function ready(workspaceId: string, runId: string) {
   const a = owned(workspaceId, runId)
-  if (!a || a.state !== 'ready' || !a.zip || !a.entries || !a.files) throw new Error('Open the archive first')
+  if (!a || a.state !== 'ready' || !a.zip || !a.entries || !a.files) throw new Error(ARCHIVE_CLOSED)
+  // The local copy must not outlive the backup: once retention or a delete removed the last stored
+  // copy, the cached archive goes too.
+  if (!db().prepare("SELECT 1 FROM run_copies WHERE run_id = ? AND status = 'ok' AND deleted_at IS NULL LIMIT 1").get(runId)) {
+    dropArchive(runId)
+    throw new Error(ARCHIVE_CLOSED)
+  }
   a.lastUsed = Date.now()
   return a as Archive & { zip: yauzl.ZipFile; entries: Map<string, yauzl.Entry>; files: ArchiveFile[] }
 }

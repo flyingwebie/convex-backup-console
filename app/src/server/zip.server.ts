@@ -145,7 +145,7 @@ export async function rewriteZip(
     const dir = name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : ''
     const m = TABLE_FILE.exec(name)
     const table = m?.[1]
-    const isStorage = name.startsWith('_storage/')
+    const isStorage = /(?:^|\/)_storage\//.test(name) // root and per-component file storage
     if (isStorage && opts.includeFiles === false) continue
     // Drop every file (documents, generated schema…) of user tables that weren't selected.
     if (keep && dir && isUserTable(dir) && !dir.endsWith('/_storage') && !keep.has(dir)) continue

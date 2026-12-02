@@ -74,7 +74,7 @@ export const getOverviewTopology = createServerFn({ method: 'GET' }).handler(asy
         from: job.id,
         to: destinationId,
         health: !lastCopy ? 'inactive' : lastCopy.run_status === 'running' ? 'running' : lastCopy.copy_status === 'ok' ? 'success' : 'danger',
-        label: !lastCopy ? 'nothing stored' : lastCopy.run_status === 'running' ? 'uploading' : `${lastCopy.copy_status === 'ok' ? 'stored' : 'failed'} ${shortTimeAgo(lastCopy.started_at)}`,
+        label: !lastCopy ? 'nothing stored' : `${lastCopy.copy_status === 'ok' ? 'stored' : 'failed'} ${shortTimeAgo(lastCopy.started_at)}`,
       })
     }
   }

@@ -185,6 +185,8 @@ export function TopologyMap({
   const [stacked, setStacked] = useState(false)
   const allNodes = [...instances, ...jobs, ...destinations]
 
+  // Re-measure when cards are added, removed or reordered: a reorder moves cards without resizing anything.
+  const orderKey = [instances, jobs, destinations].map((col) => col.map((n) => n.id).join(',')).join('|')
   useLayoutEffect(() => {
     const container = containerRef.current
     if (!container) return
@@ -209,9 +211,9 @@ export function TopologyMap({
       window.removeEventListener('resize', measure)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [instances.length, jobs.length, destinations.length, edges.length, stacked])
+  }, [orderKey, edges.length, stacked])
 
-  const routed = useMemo(() => routeEdges(edges, rects), [edges, rects])
+const routed = useMemo(() => routeEdges(edges, rects), [edges, rects])
   const lit = useMemo(() => (hovered ? pathThrough(hovered, edges) : null), [hovered, edges])
 
   if (stacked) {

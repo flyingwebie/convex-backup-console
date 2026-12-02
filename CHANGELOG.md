@@ -16,7 +16,9 @@ changes below. Upgrading from any beta needs no manual steps — the database mi
   upload date and SHA-256, step through with previous/next, or download just that file. Opening an
   archive is an explicit step: the backup is downloaded (and decrypted) once to the console's data
   volume, kept while in use and dropped after 30 minutes idle. Needs the download permission and is
-  audited as `backup.browsed`. Stored files are served sandboxed and never run as part of the console.
+  audited as `backup.browsed`. Stored files are served with a sandboxing policy so they never run as
+  part of the console; PDFs are the one exception (browsers won't display a sandboxed PDF) and open in
+  the browser's own PDF viewer. The local copy is dropped as soon as the backup's last stored copy is gone.
 - **Preview documents:** each table in the contents sheet has a Documents button that shows the first
   documents of that table straight from the backup.
 - **Select and delete several backups:** checkboxes (and select-all) on Runs & restores, with a bar
@@ -48,6 +50,7 @@ changes below. Upgrading from any beta needs no manual steps — the database mi
 - **Schedules in words:** any fixed daily, weekly or monthly cron reads as "Daily at 02:00" or
   "Weekly, Sunday 04:00" instead of the raw expression.
 - Wide tables now scroll inside their card instead of stretching the whole page.
+- A restore without stored files now also leaves out the file storage of Convex components.
 
 ## 1.0.0-beta.4 — 2026-11-07
 
