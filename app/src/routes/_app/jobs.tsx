@@ -1,11 +1,11 @@
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useServerFn } from '@tanstack/react-start'
-import { CalendarClock, History, Lock, MoreHorizontal, Pencil, Play, Plus, Trash2 } from 'lucide-react'
+import { CalendarClock, Cloud, History, Loader2, Lock, MoreHorizontal, Pencil, Play, Plus, Server, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { z } from 'zod'
 import { Confirm } from '~/components/confirm'
 import { PageBody, PageHeader } from '~/components/page'
-import { EntityChip, StatusDot, entityHref, type DotStatus } from '~/components/viz'
+import { EntityChip, PipelineSteps, StatusDot, entityHref, type DotStatus } from '~/components/viz'
 import { useFocusRow } from '~/hooks/use-focus-row'
 import { cn } from '~/lib/utils'
 import { Button } from '~/components/ui/button'
@@ -19,13 +19,16 @@ import { Input } from '~/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '~/components/ui/select'
 import { Switch } from '~/components/ui/switch'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '~/components/ui/table'
-import { CRON_PRESETS, describeCron, describeRetention, PROVIDER_LABEL, timeAgo } from '~/lib/format'
+import { CRON_PRESETS, describeCron, describeRetention, duration, formatBytes, formatDate, hostOf, PROVIDER_LABEL, timeAgo } from '~/lib/format'
+import { activeStageLabel, stepsFromStages } from '~/lib/run-steps'
+import { Tooltip, TooltipContent, TooltipTrigger } from '~/components/ui/tooltip'
 import { useAction, usePolling } from '~/lib/use-action'
 import { useWorkspace } from '~/lib/use-workspace'
 import type { Action } from '~/lib/permissions'
 import { addJob, deleteJob, getJobs, runJobNow, setJobEnabled, updateJob, type JobView } from '~/server/fns'
 
 const LAST_RUN_DOT: Record<string, DotStatus> = { ok: 'success', partial: 'warning', failed: 'danger' }
+const LAST_RUN_WORD: Record<string, string> = { ok: 'Succeeded', partial: 'Partial', failed: 'Failed' }
 
 export const Route = createFileRoute('/_app/jobs')({
   // `?action=new` lets the ⌘K command palette (and the create-bucket wizard's "Done" step) deep-link
@@ -50,11 +53,13 @@ function Jobs() {
   const toggle = useServerFn(setJobEnabled)
   const del = useServerFn(deleteJob)
   const { run, pending } = useAction()
-  usePolling(data.instances.some((i) => i.busy))
+  // A run in flight updates its row every few seconds (live step + elapsed time) until it ends.
+  usePolling(data.jobs.some((j) => j.running) || data.instances.some((i) => i.busy))
   const { can: allowed } = useWorkspace()
   const instance = (id: string) => data.instances.find((i) => i.id === id)
   const dest = (id: string) => data.destinations.find((d) => d.id === id)?.name ?? '?'
   const ready = data.instances.length > 0 && data.destinations.length > 0
+  const running = data.jobs.filter((j) => j.running).length
 
   return (
     <>
@@ -93,6 +98,7 @@ function Jobs() {
                     <TableHead className="pl-4">Job</TableHead>
                     <TableHead>Instance</TableHead>
                     <TableHead>Schedule</TableHead>
+                    <TableHead>Last run</TableHead>
                     <TableHead>Retention</TableHead>
                     <TableHead>Destinations</TableHead>
                     <TableHead>Active</TableHead>
@@ -122,13 +128,11 @@ function Jobs() {
             </Card>
             <div className="text-muted-foreground flex flex-wrap items-center justify-between gap-2 text-xs">
               <span>{data.jobs.length} job{data.jobs.length === 1 ? '' : 's'}, {data.jobs.filter((j) => j.enabled).length} active</span>
-              <span className="flex items-center gap-3">
-                <span>Dot = last run</span>
-                <span className="flex items-center gap-1"><StatusDot status="success" size="sm" /> Succeeded</span>
-                <span className="flex items-center gap-1"><StatusDot status="warning" size="sm" /> Partial</span>
-                <span className="flex items-center gap-1"><StatusDot status="danger" size="sm" /> Failed</span>
-                <span className="flex items-center gap-1"><StatusDot status="neutral" size="sm" /> No recent run</span>
-              </span>
+              {running > 0 && (
+                <span className="text-foreground flex items-center gap-1.5">
+                  <StatusDot status="running" size="sm" /> {running} running now — this page refreshes by itself
+                </span>
+              )}
             </div>
           </>
         )}
@@ -168,27 +172,73 @@ function JobRow({
   onEdit: () => void
 }) {
   const { ref, highlight } = useFocusRow<HTMLTableRowElement>(j.id, focus)
+  const live = j.running
+  const last = j.last_run
   return (
-    <TableRow ref={ref} className={cn(highlight && 'bg-primary/10 ring-2 ring-inset ring-primary/50 transition-colors duration-700')}>
+    <TableRow
+      ref={ref}
+      className={cn(live && 'bg-running-muted/40 hover:bg-running-muted/50', highlight && 'bg-primary/10 ring-2 ring-inset ring-primary/50 transition-colors duration-700')}
+    >
       <TableCell className="pl-4">
         <div className="flex items-center gap-2 font-medium">
+          {live && <StatusDot status="running" label="Running" />}
           {j.name}
           {j.encrypt && <Lock className="text-muted-foreground size-3.5" aria-label="Encrypted" />}
         </div>
         <div className="text-muted-foreground text-xs">{j.include_storage ? 'Database + file storage' : 'Database only'}</div>
       </TableCell>
       <TableCell>
-        {inst ? <EntityChip kind="instance" name={inst.name} {...entityHref('instance', inst.id)} size="sm" /> : <span className="text-muted-foreground text-xs">Deleted instance</span>}
+        {inst ? (
+          <div className="flex max-w-64 flex-col items-start gap-1">
+            <EntityChip kind="instance" name={inst.name} {...entityHref('instance', inst.id)} size="sm" />
+            {/* Which server this is: self-hosted or Convex Cloud, and its address. */}
+            <div className="text-muted-foreground flex max-w-full items-center gap-1 text-xs">
+              {inst.kind === 'cloud' ? <Cloud className="size-3 shrink-0" aria-hidden /> : <Server className="size-3 shrink-0" aria-hidden />}
+              <span className="shrink-0">{inst.kind === 'cloud' ? `Cloud${inst.deployment_type ? ` · ${inst.deployment_type}` : ''}` : 'Self-hosted'}</span>
+              <span aria-hidden>·</span>
+              <a href={inst.url} target="_blank" rel="noreferrer" className="hover:text-foreground truncate font-mono hover:underline" title={inst.url}>
+                {hostOf(inst.url)}
+              </a>
+            </div>
+          </div>
+        ) : (
+          <span className="text-muted-foreground text-xs">Deleted instance</span>
+        )}
       </TableCell>
       <TableCell>
         <div className={j.cron ? 'text-sm' : 'text-muted-foreground text-sm'}>{describeCron(j.cron)}</div>
-        <div className="mt-0.5 flex items-center gap-1.5 text-xs">
-          {j.last_status && <StatusDot status={LAST_RUN_DOT[j.last_status] ?? 'neutral'} size="sm" label={j.last_status} />}
-          <span className={j.last_status === 'failed' ? 'text-danger' : 'text-muted-foreground'}>
-            {j.next_run ? `Next run ${timeAgo(j.next_run)}` : j.cron ? 'Next run —' : ''}
-            {j.last_status === 'failed' && !j.next_run ? 'Last run failed' : ''}
-          </span>
-        </div>
+        {j.cron && (
+          <div className="text-muted-foreground mt-0.5 text-xs">{j.next_run ? `Next run ${timeAgo(j.next_run)}` : 'Paused — no run scheduled'}</div>
+        )}
+      </TableCell>
+      <TableCell>
+        {live ? (
+          <div className="flex flex-col gap-1">
+            <span className="flex items-center gap-1.5 text-sm font-medium">
+              <Loader2 className="text-running size-3.5 animate-spin" aria-hidden />
+              {activeStageLabel(live.stages)}…
+            </span>
+            <div className="flex items-center gap-2">
+              {live.stages?.length ? <PipelineSteps steps={stepsFromStages(live.stages)} compact /> : null}
+              <span className="text-muted-foreground font-mono text-xs tabular-nums" suppressHydrationWarning>{duration(live.started_at, Date.now())}</span>
+            </div>
+          </div>
+        ) : last ? (
+          <Link to="/runs" search={{ job: j.id }} className="group flex flex-col gap-0.5">
+            <span className={cn('flex items-center gap-1.5 text-sm', last.status === 'failed' && 'text-danger font-medium')}>
+              <StatusDot status={LAST_RUN_DOT[last.status] ?? 'neutral'} size="sm" />
+              <Tooltip>
+                <TooltipTrigger asChild><span className="group-hover:underline">{LAST_RUN_WORD[last.status] ?? last.status} {timeAgo(last.started_at)}</span></TooltipTrigger>
+                <TooltipContent>{formatDate(last.started_at)}</TooltipContent>
+              </Tooltip>
+            </span>
+            <span className="text-muted-foreground font-mono text-xs">
+              {[duration(last.started_at, last.finished_at), last.bytes != null && formatBytes(last.bytes)].filter(Boolean).join(' · ') || '—'}
+            </span>
+          </Link>
+        ) : (
+          <span className="text-muted-foreground text-sm">Never ran</span>
+        )}
       </TableCell>
       <TableCell className="text-sm">{describeRetention(j)}</TableCell>
       <TableCell>
@@ -219,9 +269,17 @@ function JobRow({
       </TableCell>
       <TableCell className="pr-4 text-right">
         <div className="flex justify-end gap-1">
-          {allowed('run') && <Button size="sm" variant="outline" disabled={pending || inst?.busy} onClick={() => run(() => runNow({ data: { id: j.id } }), { success: `${j.name} started` })}>
-            <Play /> Run
-          </Button>}
+          {allowed('run') && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={pending || Boolean(live) || inst?.busy}
+              title={!live && inst?.busy ? `Another backup of ${inst.name} is running` : undefined}
+              onClick={() => run(() => runNow({ data: { id: j.id } }), { success: `${j.name} started` })}
+            >
+              {live ? <><Loader2 className="animate-spin" /> Running</> : <><Play /> Run</>}
+            </Button>
+          )}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" size="icon" aria-label="Actions"><MoreHorizontal /></Button>

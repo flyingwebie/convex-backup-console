@@ -23,6 +23,7 @@ import { pipeline } from 'node:stream/promises'
 import { decryptStream } from './encryption.server'
 import { inspectZip, type Manifest, type ScrubRule } from './zip.server'
 import { deleteRun as deleteRunNow, purgeItem, purgeWorkspace, restoreItem, restoreWorkspace, softDelete, softDeleteWorkspace, workspaceGraceDays } from './purge.server'
+import { dropArchive } from './archive.server'
 import { isRestoring, startRestore } from './restore.server'
 import { nextRun, syncSchedules } from './scheduler.server'
 import { openDestination, type DestinationRow } from './storage.server'
@@ -147,7 +148,7 @@ export const createWorkspace = createServerFn({ method: 'POST' })
 
 // ── Shared row shapes ────────────────────────────────────────
 
-type CopyRow = { destination_id: string; status: string; error: string | null; key: string; deleted: number; locked_until: number | null }
+type CopyRow = { destination_id: string; status: string; error: string | null; key: string; deleted: number; deleted_at: number | null; locked_until: number | null }
 
 function listRuns(ws: string, limit: number, jobId?: string, range: { from?: number; to?: number } = {}) {
   const where = [jobId && 'AND r.job_id = ?', range.from != null && 'AND r.started_at >= ?', range.to != null && 'AND r.started_at < ?'].filter(Boolean).join(' ')
@@ -155,7 +156,7 @@ function listRuns(ws: string, limit: number, jobId?: string, range: { from?: num
   const rows = db()
     .prepare(
       `SELECT r.*, j.name AS job_name, i.name AS instance_name,
-         (SELECT json_group_array(json_object('destination_id', c.destination_id, 'status', c.status, 'error', c.error, 'key', c.object_key, 'deleted', c.deleted_at IS NOT NULL, 'locked_until', c.locked_until))
+         (SELECT json_group_array(json_object('destination_id', c.destination_id, 'status', c.status, 'error', c.error, 'key', c.object_key, 'deleted', c.deleted_at IS NOT NULL, 'deleted_at', c.deleted_at, 'locked_until', c.locked_until))
           FROM run_copies c WHERE c.run_id = r.id) AS copies
        FROM runs r LEFT JOIN jobs j ON j.id = r.job_id LEFT JOIN instances i ON i.id = r.instance_id
        WHERE r.workspace_id = ? ${where}
@@ -278,8 +279,11 @@ function listJobs(ws: string) {
     }[]
   ).map((j) => {
     const last = db()
-      .prepare("SELECT status FROM runs WHERE job_id = ? AND status != 'running' ORDER BY started_at DESC LIMIT 1")
-      .get(j.id) as { status: string } | undefined
+      .prepare("SELECT status, started_at, finished_at, bytes FROM runs WHERE job_id = ? AND status != 'running' ORDER BY started_at DESC LIMIT 1")
+      .get(j.id) as { status: 'ok' | 'partial' | 'failed'; started_at: number; finished_at: number | null; bytes: number | null } | undefined
+    const active = db()
+      .prepare("SELECT id, started_at, trigger, stages FROM runs WHERE job_id = ? AND status = 'running' ORDER BY started_at DESC LIMIT 1")
+      .get(j.id) as { id: string; started_at: number; trigger: string; stages: string | null } | undefined
     return {
       ...j,
       include_storage: Boolean(j.include_storage),
@@ -289,7 +293,11 @@ function listJobs(ws: string) {
       next_run: j.enabled && j.cron ? nextRun(j.cron, tz) : null,
       // Last-run outcome (DESIGN.md §8: "inline last-run StatusDot next to next run"). `null` means
       // no completed run has been recorded yet for this job.
-      last_status: (last?.status as 'ok' | 'partial' | 'failed' | undefined) ?? null,
+      last_status: last?.status ?? null,
+      /** The most recent finished run (when, how long, how big) — `null` until the job has run once. */
+      last_run: last ?? null,
+      /** The run in flight right now, with its live pipeline stages — `null` when the job is idle. */
+      running: active ? { id: active.id, started_at: active.started_at, trigger: active.trigger, stages: active.stages ? (JSON.parse(active.stages) as Stage[]) : null } : null,
     }
   })
 }
@@ -299,12 +307,16 @@ function listRestores(ws: string, limit: number) {
   return db()
     .prepare(
       `SELECT x.id, x.run_id, x.object_key, x.target_name, x.mode, x.actor, x.status, x.confirm_message, x.rows_written, x.error,
-              x.started_at, x.finished_at, x.tables, x.scrubbed, t.url AS target_url,
-              i.name AS source_name, r.started_at AS backup_at, r.bytes AS backup_bytes, r.encrypted AS backup_encrypted,
+              x.started_at, x.finished_at, x.tables, x.scrubbed, x.include_files, x.target_instance_id, t.url AS target_url,
+              t.kind AS target_kind, t.deployment_type AS target_deployment_type,
+              r.instance_id AS source_instance_id, i.name AS source_name, i.url AS source_url, i.kind AS source_kind,
+              i.deployment_type AS source_deployment_type, j.name AS job_name,
+              r.started_at AS backup_at, r.bytes AS backup_bytes, r.encrypted AS backup_encrypted,
               d.name AS destination_name, d.kind AS destination_kind,
               (SELECT COUNT(*) FROM restore_logs l WHERE l.restore_id = x.id) AS log_lines
        FROM restores x
        LEFT JOIN runs r ON r.id = x.run_id
+       LEFT JOIN jobs j ON j.id = r.job_id
        LEFT JOIN instances i ON i.id = r.instance_id
        LEFT JOIN instances t ON t.id = x.target_instance_id
        LEFT JOIN destinations d ON d.id = x.destination_id
@@ -312,6 +324,16 @@ function listRestores(ws: string, limit: number) {
     )
     .all(ws) as {
     target_url: string | null
+    target_instance_id: string | null
+    target_kind: 'self_hosted' | 'cloud' | null
+    target_deployment_type: string | null
+    source_instance_id: string | null
+    source_url: string | null
+    source_kind: 'self_hosted' | 'cloud' | null
+    source_deployment_type: string | null
+    job_name: string | null
+    /** 1 = stored files restored too, 0 = documents only, null = not recorded (restores before 1.0.0-beta.5). */
+    include_files: number | null
     source_name: string | null
     backup_at: number | null
     backup_bytes: number | null
@@ -1175,6 +1197,26 @@ export const deleteRun = createServerFn({ method: 'POST' })
   .handler(async ({ data }) => {
     const { ws, user } = await requireWorkspace('purge')
     await deleteRunNow(ws.id, data.id, user.email)
+    dropArchive(data.id)
+  })
+
+/** Bulk delete from Runs: each backup is deleted on its own, so one locked or unreachable copy doesn't block the rest. */
+export const deleteRuns = createServerFn({ method: 'POST' })
+  .validator(parse(z.object({ ids: z.array(z.string()).min(1).max(500), confirm: z.literal('DELETE') })))
+  .handler(async ({ data }) => {
+    const { ws, user } = await requireWorkspace('purge')
+    const failed: { id: string; error: string }[] = []
+    let deleted = 0
+    for (const id of new Set(data.ids)) {
+      try {
+        await deleteRunNow(ws.id, id, user.email)
+        dropArchive(id)
+        deleted++
+      } catch (err) {
+        failed.push({ id, error: err instanceof Error ? err.message : String(err) })
+      }
+    }
+    return { deleted, failed }
   })
 
 // ── Trash ────────────────────────────────────────────────────

@@ -56,7 +56,7 @@ function AppLayout() {
       <script dangerouslySetInnerHTML={{ __html: `document.documentElement.dataset.theme=${JSON.stringify(theme)}` }} />
       <CommandPaletteProvider>
         <AppSidebar app={app} onTour={() => setTimeout(tour, 150)} />
-        <SidebarInset>
+        <SidebarInset className="min-w-0">
           {/* Remount pages when switching workspace so no state leaks across. */}
           <Outlet key={app.active?.id ?? 'none'} />
         </SidebarInset>

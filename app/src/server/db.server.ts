@@ -177,6 +177,8 @@ function migrate(conn: Database.Database) {
   add('workspace_settings', 'scrub_rules', 'TEXT')
   add('restores', 'tables', 'TEXT')
   add('restores', 'scrubbed', 'INTEGER NOT NULL DEFAULT 0')
+  // Whether a restore brought stored files along (null = not recorded by older versions).
+  add('restores', 'include_files', 'INTEGER')
   // Deletion policy per storage type (replaces the single purge_backups); API/GitHub Action switch.
   if (!cols('workspace_settings').includes('purge_remote')) {
     add('workspace_settings', 'purge_remote', 'INTEGER NOT NULL DEFAULT 0')

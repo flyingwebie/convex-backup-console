@@ -62,7 +62,7 @@ export function PipelineSteps({
 }) {
   if (orientation === 'vertical') return <VerticalSteps steps={steps} className={className} />
   return (
-    <div className={cn('flex items-center', className)}>
+    <div className={cn('flex items-center', !compact && 'flex-wrap gap-y-1.5', className)}>
       {steps.map((step, i) => (
         <div key={step.id} className="flex items-center">
           {compact ? (
@@ -78,10 +78,14 @@ export function PipelineSteps({
               type="button"
               disabled={step.status !== 'failed' || !step.onRetry}
               onClick={step.onRetry}
+              title={step.detail}
               className={cn('flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs whitespace-nowrap', CHIP_BG[step.status])}
             >
               {ICON[step.status]}
               {step.label}
+              {/* A finished step's detail is its duration ("12.4s") — short, so it rides in the chip.
+                  Error and skip reasons can run long; those stay in the tooltip. */}
+              {step.detail && step.status === 'done' && <span className="text-muted-foreground font-mono text-[11px] tabular-nums">{step.detail}</span>}
             </button>
           )}
           {i < steps.length - 1 && <div aria-hidden className="bg-border mx-1 h-px w-3 shrink-0" />}

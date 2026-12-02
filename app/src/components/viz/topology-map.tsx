@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ChevronRight } from 'lucide-react'
 import { cn } from '~/lib/utils'
 import { BreadcrumbTrail, EntityChip } from './entity-chip'
-import type { EntityKind } from './entity-kind'
-import { NodeCard } from './node-card'
+import { ENTITY_ICON, ENTITY_TINT, type EntityKind } from './entity-kind'
+import { NodeCard, type NodeTag } from './node-card'
 import type { DotStatus } from './status-dot'
 
 export type TopologyNode = {
@@ -10,8 +11,14 @@ export type TopologyNode = {
   kind: EntityKind
   title: string
   subtitle?: string
+  /** False when the subtitle is a sentence ("Daily at 03:00"), not a data value (a host, a bucket). */
+  subtitleMono?: boolean
+  /** What this node is, at a glance: "Self-hosted", "Cloud · prod", "Paused", "Cloudflare R2". */
+  tags?: NodeTag[]
   status?: DotStatus
   to?: string
+  /** Search params for the link, e.g. `{ focus: id }` to land on this entity's row. */
+  search?: Record<string, string>
 }
 
 export type EdgeHealth = 'success' | 'danger' | 'running' | 'inactive'
@@ -20,7 +27,7 @@ export type TopologyEdge = {
   from: string
   to: string
   health: EdgeHealth
-  /** Small inline label, e.g. "last run 2h ago" or "every 6h". */
+  /** Small inline label, e.g. "ran 2h ago" or "stored 2h ago". */
   label?: string
 }
 
@@ -36,7 +43,10 @@ type Rect = { top: number; left: number; width: number; height: number }
 /** Below this container width (px) the map switches from the 3-column graph to a stacked,
  * single-column layout: grouped Instances → Jobs → Destinations sections with short connector
  * strips between them and per-node connection chips instead of measured SVG edges. */
-const STACK_BREAKPOINT = 640
+const STACK_BREAKPOINT = 780
+
+/** Width of one node in the 3-column graph. Wide enough for a host name or a bucket path. */
+const NODE_WIDTH = 'w-[228px]'
 
 const EDGE_TO_DOT: Record<EdgeHealth, DotStatus> = {
   success: 'success',
@@ -45,10 +55,93 @@ const EDGE_TO_DOT: Record<EdgeHealth, DotStatus> = {
   inactive: 'neutral',
 }
 
+/** What each column *is*, in the reader's words — the map is read left to right. */
+const COLUMNS = {
+  instance: { label: 'Instances', caption: 'The Convex deployments being backed up' },
+  job: { label: 'Jobs', caption: 'What runs, and on which schedule' },
+  destination: { label: 'Destinations', caption: 'Where the backup files are stored' },
+} as const
+
+/** Every node on a path through `id`: an instance lights up its jobs and their destinations, a
+ * destination lights up the jobs writing to it and the instances behind those jobs. */
+function pathThrough(id: string, edges: TopologyEdge[]): Set<string> {
+  const set = new Set([id])
+  const walk = (from: string, dir: 'down' | 'up') => {
+    for (const e of edges) {
+      const next = dir === 'down' ? (e.from === from ? e.to : null) : e.to === from ? e.from : null
+      if (next && !set.has(next)) {
+        set.add(next)
+        walk(next, dir)
+      }
+    }
+  }
+  walk(id, 'down')
+  walk(id, 'up')
+  return set
+}
+
+type EdgeGeometry = { edge: TopologyEdge; d: string; x2: number; y2: number; labelFits: boolean; key: string }
+
+/**
+ * Routes every edge as a rounded orthogonal path. Each edge gets its own port on both nodes (spread
+ * down the node's side, ordered by where the other end sits) and edges leaving different nodes turn
+ * in different lanes — so lines that used to pile onto one shared spine, with their labels on top
+ * of each other, now stay apart. The label rides the last horizontal stretch, right before the
+ * arrowhead, where the edge is alone.
+ */
+function routeEdges(edges: TopologyEdge[], rects: Record<string, Rect>): EdgeGeometry[] {
+  const drawable = edges.filter((e) => rects[e.from] && rects[e.to])
+  const centerY = (id: string) => rects[id].top + rects[id].height / 2
+  const out = new Map<string, TopologyEdge[]>()
+  const inc = new Map<string, TopologyEdge[]>()
+  for (const e of drawable) {
+    out.set(e.from, [...(out.get(e.from) ?? []), e])
+    inc.set(e.to, [...(inc.get(e.to) ?? []), e])
+  }
+  for (const list of out.values()) list.sort((a, b) => centerY(a.to) - centerY(b.to))
+  for (const list of inc.values()) list.sort((a, b) => centerY(a.from) - centerY(b.from))
+  // One turning lane per source node, per column gap (sources in a column share a right edge).
+  const lanes = new Map<number, string[]>()
+  for (const e of drawable) {
+    const col = Math.round(rects[e.from].left)
+    const list = lanes.get(col) ?? []
+    if (!list.includes(e.from)) list.push(e.from)
+    lanes.set(col, list)
+  }
+  for (const list of lanes.values()) list.sort((a, b) => centerY(a) - centerY(b))
+
+  return drawable.map((edge, i) => {
+    const from = rects[edge.from]
+    const to = rects[edge.to]
+    const o = out.get(edge.from)!
+    const n = inc.get(edge.to)!
+    const x1 = from.left + from.width
+    const x2 = to.left
+    const y1 = from.top + (from.height * (o.indexOf(edge) + 1)) / (o.length + 1)
+    const y2 = to.top + (to.height * (n.indexOf(edge) + 1)) / (n.length + 1)
+    const gap = x2 - x1
+    const sources = lanes.get(Math.round(from.left))!
+    const laneStep = Math.min(12, Math.max(0, gap * 0.4 - 20) / Math.max(1, sources.length - 1))
+    const lane = x1 + Math.min(20, gap / 3) + sources.indexOf(edge.from) * laneStep
+    const tip = x2 - 7 // the arrowhead takes the last 7px
+    const r = Math.min(8, Math.abs(y2 - y1) / 2)
+    const s = y2 > y1 ? 1 : -1
+    const d =
+      r < 1
+        ? `M ${x1} ${y1} H ${tip}`
+        : `M ${x1} ${y1} H ${lane - r} Q ${lane} ${y1} ${lane} ${y1 + s * r} V ${y2 - s * r} Q ${lane} ${y2} ${lane + r} ${y2} H ${tip}`
+    const labelWidth = (edge.label?.length ?? 0) * 6.1 + 12
+    // Room for the label between the turning lane and the arrowhead, and between neighbouring ports.
+    const labelFits = x2 - lane > labelWidth + 28 && to.height / (n.length + 1) >= 17
+    return { edge, d, x2, y2, labelFits, key: `${edge.from}-${edge.to}-${i}` }
+  })
+}
+
 /**
  * TopologyMap (DESIGN.md §5.2/§5.6) — the Overview page's visual anchor: Instances → Jobs →
- * Destinations laid out in three columns, with orthogonal SVG edges colored by the health of the
- * last run on that connection. Hovering a node highlights its connected edges and dims the rest.
+ * Destinations laid out in three captioned columns across the full width, joined by orthogonal SVG
+ * edges that end in an arrowhead (data flows left to right) and are colored by the health of the
+ * last run on that connection. Hovering a node highlights its whole path and dims the rest.
  * Pure React + SVG, positions measured from the live NodeCard DOM via ResizeObserver (no graph
  * library) so it stays correct through font loading, column-count changes and window resizes.
  *
@@ -61,12 +154,12 @@ const EDGE_TO_DOT: Record<EdgeHealth, DotStatus> = {
  *
  * ```tsx
  * <TopologyMap
- *   instances={[{ id: 'i1', kind: 'instance', title: 'prod-eu', subtitle: 'prod-eu.example.com', status: 'success', to: '/instances' }]}
- *   jobs={[{ id: 'j1', kind: 'job', title: 'nightly-prod', subtitle: 'every 6h', status: 'running', to: '/jobs' }]}
- *   destinations={[{ id: 'd1', kind: 'destination', title: 'prod-eu-backups', subtitle: 'r2 · eu', status: 'success', to: '/destinations' }]}
+ *   instances={[{ id: 'i1', kind: 'instance', title: 'prod-eu', subtitle: 'prod-eu.example.com', tags: [{ label: 'Self-hosted' }], status: 'success', to: '/instances' }]}
+ *   jobs={[{ id: 'j1', kind: 'job', title: 'nightly-prod', subtitle: 'Every 6 hours', subtitleMono: false, status: 'running', to: '/jobs' }]}
+ *   destinations={[{ id: 'd1', kind: 'destination', title: 'prod-eu-backups', subtitle: 'acme-backups/convex', tags: [{ label: 'Cloudflare R2' }], status: 'success', to: '/destinations' }]}
  *   edges={[
- *     { from: 'i1', to: 'j1', health: 'running' },
- *     { from: 'j1', to: 'd1', health: 'success', label: 'last run 2h ago' },
+ *     { from: 'i1', to: 'j1', health: 'running', label: 'running now' },
+ *     { from: 'j1', to: 'd1', health: 'success', label: 'stored 2h ago' },
  *   ]}
  * />
  * ```
@@ -85,6 +178,7 @@ export function TopologyMap({
   className?: string
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
+  const canvasRef = useRef<HTMLDivElement>(null)
   const nodeRefs = useRef(new Map<string, HTMLDivElement>())
   const [rects, setRects] = useState<Record<string, Rect>>({})
   const [hovered, setHovered] = useState<string | null>(null)
@@ -95,8 +189,9 @@ export function TopologyMap({
     const container = containerRef.current
     if (!container) return
     const measure = () => {
-      const base = container.getBoundingClientRect()
-      setStacked(base.width < STACK_BREAKPOINT)
+      setStacked(container.getBoundingClientRect().width < STACK_BREAKPOINT)
+      // Measured against the canvas (which scrolls with the nodes), not the scroll container.
+      const base = (canvasRef.current ?? container).getBoundingClientRect()
       const next: Record<string, Rect> = {}
       for (const [id, el] of nodeRefs.current) {
         const r = el.getBoundingClientRect()
@@ -114,10 +209,10 @@ export function TopologyMap({
       window.removeEventListener('resize', measure)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [instances.length, jobs.length, destinations.length, edges.length])
+  }, [instances.length, jobs.length, destinations.length, edges.length, stacked])
 
-  const isConnected = (edge: TopologyEdge) => hovered != null && (edge.from === hovered || edge.to === hovered)
-  const anyHover = hovered != null
+  const routed = useMemo(() => routeEdges(edges, rects), [edges, rects])
+  const lit = useMemo(() => (hovered ? pathThrough(hovered, edges) : null), [hovered, edges])
 
   if (stacked) {
     return (
@@ -135,110 +230,125 @@ export function TopologyMap({
     )
   }
 
+  const columnProps = { nodeRefs, setHovered, lit, allEmpty: allNodes.length === 0 }
+
   return (
     <div ref={containerRef} className={cn('relative w-full overflow-x-auto', className)}>
-      {/* functional depth wash — the one decorative-looking gradient this system allows, because it's
-          literally the canvas behind the graph, not a decorative page background. */}
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-0 rounded-lg"
-        style={{ background: 'radial-gradient(ellipse 80% 60% at 50% 0%, var(--accent), transparent 70%)' }}
-      />
-      <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible" aria-hidden>
-        {edges.map((edge, i) => {
-          const from = rects[edge.from]
-          const to = rects[edge.to]
-          if (!from || !to) return null
-          const x1 = from.left + from.width
-          const y1 = from.top + from.height / 2
-          const x2 = to.left
-          const y2 = to.top + to.height / 2
-          const midX = x1 + (x2 - x1) / 2
-          const d = `M ${x1} ${y1} H ${midX} V ${y2} H ${x2}`
-          const dimmed = anyHover && !isConnected(edge)
-          return (
-            <g key={`${edge.from}-${edge.to}-${i}`} opacity={dimmed ? 0.25 : 1}>
-              <path
-                d={d}
-                fill="none"
-                stroke={EDGE_STROKE[edge.health]}
-                strokeWidth={isConnected(edge) ? 2 : 1.5}
-                strokeDasharray={edge.health === 'inactive' ? '4 3' : edge.health === 'running' ? '6 4' : undefined}
-                opacity={edge.health === 'inactive' ? 0.4 : 1}
-                className={edge.health === 'running' ? 'edge-flow' : undefined}
-              />
-              {edge.label && (
-                <g transform={`translate(${midX}, ${(y1 + y2) / 2})`}>
-                  <rect x={-1} y={-8} width={edge.label.length * 5.4 + 8} height={16} rx={4} fill="var(--background)" stroke="var(--border)" />
-                  <text x={3} y={3} className="font-mono" fontSize={10} fill="var(--muted-foreground)">
-                    {edge.label}
-                  </text>
-                </g>
-              )}
-            </g>
-          )
-        })}
-      </svg>
+      <div ref={canvasRef} className="relative min-w-[764px]">
+        {/* functional depth wash — the one decorative-looking gradient this system allows, because it's
+            literally the canvas behind the graph, not a decorative page background. */}
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-0 rounded-lg"
+          style={{ background: 'radial-gradient(ellipse 80% 60% at 50% 0%, var(--accent), transparent 70%)' }}
+        />
+        <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible" aria-hidden>
+          {routed.map(({ edge, d, x2, y2, labelFits, key }) => {
+            const on = lit != null && lit.has(edge.from) && lit.has(edge.to)
+            const dimmed = lit != null && !on
+            const stroke = EDGE_STROKE[edge.health]
+            const labelWidth = (edge.label?.length ?? 0) * 6.1 + 12
+            return (
+              <g key={key} opacity={dimmed ? 0.18 : edge.health === 'inactive' ? 0.55 : 1}>
+                <path
+                  d={d}
+                  fill="none"
+                  stroke={stroke}
+                  strokeWidth={on ? 2 : 1.5}
+                  strokeDasharray={edge.health === 'inactive' ? '4 3' : edge.health === 'running' ? '6 4' : undefined}
+                  className={edge.health === 'running' ? 'edge-flow' : undefined}
+                />
+                <polygon points={`${x2 - 1},${y2} ${x2 - 8},${y2 - 4} ${x2 - 8},${y2 + 4}`} fill={stroke} />
+                {edge.label && (labelFits || on) && (
+                  <g transform={`translate(${x2 - 14 - labelWidth}, ${y2})`}>
+                    <rect y={-8} width={labelWidth} height={16} rx={4} fill="var(--card)" stroke="var(--border)" />
+                    <text x={labelWidth / 2} y={3.5} textAnchor="middle" className="font-mono" fontSize={10} fill={edge.health === 'danger' ? 'var(--danger)' : 'var(--muted-foreground)'}>
+                      {edge.label}
+                    </text>
+                  </g>
+                )}
+              </g>
+            )
+          })}
+        </svg>
 
-      <div className="relative z-10 flex gap-10 p-2">
-        <Column label="Instances" nodes={instances} nodeRefs={nodeRefs} setHovered={setHovered} hovered={hovered} allEmpty={allNodes.length === 0} />
-        <Column label="Jobs" nodes={jobs} nodeRefs={nodeRefs} setHovered={setHovered} hovered={hovered} allEmpty={allNodes.length === 0} />
-        <Column label="Destinations" nodes={destinations} nodeRefs={nodeRefs} setHovered={setHovered} hovered={hovered} allEmpty={allNodes.length === 0} />
+        <div className="relative z-10 flex justify-between gap-10 p-2">
+          <Column kind="instance" nodes={instances} {...columnProps} />
+          <Column kind="job" nodes={jobs} {...columnProps} />
+          <Column kind="destination" nodes={destinations} {...columnProps} />
+        </div>
+        {allNodes.length === 0 && <div className="text-muted-foreground relative z-10 p-6 text-sm">Nothing to show yet.</div>}
       </div>
-      {allNodes.length === 0 && <div className="text-muted-foreground relative z-10 p-6 text-sm">Nothing to show yet.</div>}
     </div>
   )
 }
 
 function Column({
-  label,
+  kind,
   nodes,
   nodeRefs,
-  hovered,
+  lit,
   setHovered,
   allEmpty,
 }: {
-  label: string
+  kind: keyof typeof COLUMNS
   nodes: TopologyNode[]
   nodeRefs: React.MutableRefObject<Map<string, HTMLDivElement>>
-  hovered: string | null
+  /** Nodes on the hovered path (everything else dims), or null when nothing is hovered. */
+  lit: Set<string> | null
   setHovered: (id: string | null) => void
   /** The whole map (all three columns) is empty — the caller already shows one "Nothing to show
    * yet" message, so this column stays silent rather than piling on a second empty note. */
   allEmpty: boolean
 }): ReactNode {
-  if (nodes.length === 0) {
-    if (allEmpty) return null
-    return (
-      <div className="flex flex-col gap-4">
-        <div className="text-muted-foreground text-xs font-medium">{label} 0</div>
-        <div className="border-border/60 text-muted-foreground flex h-[72px] w-[180px] shrink-0 items-center justify-center rounded-lg border border-dashed p-3 text-center text-xs">
+  if (nodes.length === 0 && allEmpty) return null
+  const { label, caption } = COLUMNS[kind]
+  const Icon = ENTITY_ICON[kind]
+  const tint = ENTITY_TINT[kind]
+  return (
+    <div className={cn('flex shrink-0 flex-col gap-4', NODE_WIDTH)}>
+      <div>
+        <div className="flex items-center gap-1.5 text-sm font-medium">
+          <Icon className={cn('size-3.5', tint.fg)} aria-hidden />
+          {label}
+          <span className="text-muted-foreground font-mono text-xs font-normal">{nodes.length}</span>
+          {kind !== 'destination' && <ChevronRight className="text-muted-foreground/60 ml-auto size-3.5" aria-hidden />}
+        </div>
+        <p className="text-muted-foreground mt-0.5 text-xs">{caption}</p>
+      </div>
+      {nodes.length === 0 ? (
+        <div className="border-border/60 text-muted-foreground flex h-[72px] w-full items-center justify-center rounded-lg border border-dashed p-3 text-center text-xs">
           No {label.toLowerCase()} yet
         </div>
-      </div>
-    )
-  }
-  return (
-    <div className="flex flex-col gap-4">
-      <div className="text-muted-foreground text-xs font-medium">
-        {label} <span className="font-mono">{nodes.length}</span>
-      </div>
-      <div className="flex flex-col gap-6">
-        {nodes.map((n) => (
-          <div
-            key={n.id}
-            ref={(el) => {
-              if (el) nodeRefs.current.set(n.id, el)
-              else nodeRefs.current.delete(n.id)
-            }}
-            onMouseEnter={() => setHovered(n.id)}
-            onMouseLeave={() => setHovered(null)}
-            className={cn('transition-opacity', hovered && hovered !== n.id && 'opacity-60')}
-          >
-            <NodeCard id={n.id} kind={n.kind} title={n.title} subtitle={n.subtitle} status={n.status} to={n.to} />
-          </div>
-        ))}
-      </div>
+      ) : (
+        <div className="flex flex-col gap-5">
+          {nodes.map((n) => (
+            <div
+              key={n.id}
+              ref={(el) => {
+                if (el) nodeRefs.current.set(n.id, el)
+                else nodeRefs.current.delete(n.id)
+              }}
+              onMouseEnter={() => setHovered(n.id)}
+              onMouseLeave={() => setHovered(null)}
+              className={cn('transition-opacity', lit && !lit.has(n.id) && 'opacity-40')}
+            >
+              <NodeCard
+                id={n.id}
+                kind={n.kind}
+                title={n.title}
+                subtitle={n.subtitle}
+                subtitleMono={n.subtitleMono}
+                tags={n.tags}
+                status={n.status}
+                to={n.to}
+                search={n.search}
+                className={cn('w-full', lit?.has(n.id) && 'border-ring')}
+              />
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
@@ -374,8 +484,11 @@ function StackedNode({
         kind={node.kind}
         title={node.title}
         subtitle={node.subtitle}
+        subtitleMono={node.subtitleMono}
+        tags={node.tags}
         status={node.status}
         to={node.to}
+        search={node.search}
         className={cn('w-full', selected && 'border-ring')}
       />
       {hasConnections ? (
@@ -386,7 +499,7 @@ function StackedNode({
             return (
               <span key={`in-${e.from}`} className="flex items-center gap-1.5">
                 <span aria-hidden className="text-muted-foreground text-xs">←</span>
-                <EntityChip kind={from.kind} name={from.title} to={from.to} status={EDGE_TO_DOT[e.health]} size="sm" />
+                <EntityChip kind={from.kind} name={from.title} to={from.to} search={from.search} status={EDGE_TO_DOT[e.health]} size="sm" />
               </span>
             )
           })}
@@ -396,7 +509,7 @@ function StackedNode({
             return (
               <span key={`out-${e.to}`} className="flex items-center gap-1.5">
                 <span aria-hidden className="text-muted-foreground text-xs">→</span>
-                <EntityChip kind={to.kind} name={to.title} to={to.to} status={EDGE_TO_DOT[e.health]} size="sm" />
+                <EntityChip kind={to.kind} name={to.title} to={to.to} search={to.search} status={EDGE_TO_DOT[e.health]} size="sm" />
               </span>
             )
           })}

@@ -78,7 +78,7 @@ for (const theme of ['light', 'dark']) {
   await page.getByRole('button', { name: 'Contents' }).first().waitFor()
   await shot(`runs${suffix}`)
   await page.getByRole('button', { name: 'Contents' }).first().click()
-  await page.getByRole('dialog').getByText('Changes compared with').waitFor()
+  await page.getByRole('dialog').getByText('Change is measured against').waitFor()
   await page.waitForTimeout(600)
   await shot(`contents${suffix}`)
   await page.keyboard.press('Escape')

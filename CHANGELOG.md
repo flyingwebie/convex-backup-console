@@ -3,6 +3,49 @@
 All notable changes to the Convex Backup Console. Versions follow [SemVer](https://semver.org); images are
 published as `ghcr.io/flyingwebie/convex-backup-console:<version>`.
 
+## 1.0.0-beta.5 — 2026-12-02
+
+### Added
+
+- **Browse a backup's files:** the backup contents sheet has a Files tab — a thumbnail grid of every
+  stored file in the backup, filterable by type (images, video, audio, documents, other) and searchable
+  by storage id. Click a file to preview it (images, video, audio, PDF, plain text) with its type, size,
+  upload date and SHA-256, step through with previous/next, or download just that file. Opening an
+  archive is an explicit step: the backup is downloaded (and decrypted) once to the console's data
+  volume, kept while in use and dropped after 30 minutes idle. Needs the download permission and is
+  audited as `backup.browsed`. Stored files are served sandboxed and never run as part of the console.
+- **Preview documents:** each table in the contents sheet has a Documents button that shows the first
+  documents of that table straight from the backup.
+- **Select and delete several backups:** checkboxes (and select-all) on Runs & restores, with a bar
+  showing how many are selected and how much storage they hold. One typed confirmation deletes them
+  all; copies under Object Lock are skipped and stay selected, as does anything that failed.
+- **Stored or history only:** every run now says where its file is stored *right now* — the
+  destinations that still hold it, "Removed · history only" once retention or a delete took the file,
+  or "Nothing stored". A new "Stored or not" filter and a tally above the table (how many backups can
+  still be restored, and their total size) make the difference obvious.
+- **Running jobs are visible on Jobs:** a job that is running is highlighted with its live step, elapsed
+  time and pipeline, its Run button shows "Running", and the page refreshes itself until it finishes.
+  A new Last run column shows each job's last result, duration and size.
+
+### Changed
+
+- **Topology map is readable:** three captioned columns (Instances → Jobs → Destinations) across the full
+  width, arrows that show direction, and lines that no longer share one spine, so labels don't overlap.
+  Every node now identifies itself: instances show their host and whether they are self-hosted or Convex
+  Cloud (prod / dev), jobs show their schedule in words and when they run next, destinations show the
+  provider, bucket and Object Lock. Line labels read "ran 3h ago" / "stored 3h ago" / "failed …".
+- **Restores explain themselves:** each restore card leads with what kind it was — a *Rollback* (same
+  instance) or a *Copy to another instance* — and one sentence saying what happened, followed by what
+  was restored (all tables or which ones, with or without stored files), how existing data was treated,
+  which destination the file was read from, and the result. Restores now record whether stored files
+  were included.
+- **Backup contents sheet is much wider** (up to 76rem instead of a narrow column), with summary tiles,
+  table search, a Changed / All tables toggle and size bars.
+- **Jobs show the server:** the instance column says Self-hosted or Cloud (prod / dev) and links the host.
+- **Schedules in words:** any fixed daily, weekly or monthly cron reads as "Daily at 02:00" or
+  "Weekly, Sunday 04:00" instead of the raw expression.
+- Wide tables now scroll inside their card instead of stretching the whole page.
+
 ## 1.0.0-beta.4 — 2026-11-07
 
 ### Added

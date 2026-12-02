@@ -1,6 +1,6 @@
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useServerFn } from '@tanstack/react-start'
-import { Archive, ArrowUpRight, Bell, CalendarClock, Database, HardDrive, KeyRound, Play, Server, ShieldAlert, TriangleAlert, Upload } from 'lucide-react'
+import { Archive, ArrowUpRight, Bell, CalendarClock, Cloud, Database, HardDrive, KeyRound, Lock, Pause, Play, Server, ShieldAlert, TriangleAlert, Upload } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { InstanceKindBadge } from '~/components/instance-kind'
 import { PageBody, PageHeader } from '~/components/page'
@@ -9,8 +9,8 @@ import { Button } from '~/components/ui/button'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '~/components/ui/card'
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '~/components/ui/empty'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '~/components/ui/table'
-import { BreadcrumbTrail, EntityChip, type DotStatus, TopologyMap, type TopologyEdge } from '~/components/viz'
-import { formatBytes, timeAgo } from '~/lib/format'
+import { BreadcrumbTrail, EntityChip, entityHref, type DotStatus, TopologyMap, type TopologyEdge, type TopologyNode } from '~/components/viz'
+import { describeCron, formatBytes, PROVIDER_NAME, timeAgo } from '~/lib/format'
 import { useAction, usePolling } from '~/lib/use-action'
 import { useWorkspace } from '~/lib/use-workspace'
 import { getOverview, runJobNow } from '~/server/fns'
@@ -79,31 +79,58 @@ function Overview() {
   const jobById = (id: string) => data.jobs.find((j) => j.id === id)
 
   // Topology nodes: status dot per node derived from the edges touching it, so the map stays
-  // consistent with the alert cards/table below without a second source of truth.
-  const instanceNodes = data.instances.map((i) => ({
+  // consistent with the alert cards/table below without a second source of truth. Each node also
+  // says what it is (self-hosted or Cloud, the schedule in words, the storage provider) and where
+  // it lives (host, bucket), so nobody has to open another page to tell two instances apart.
+  const instanceNodes: TopologyNode[] = data.instances.map((i) => ({
     id: i.id,
-    kind: 'instance' as const,
+    kind: 'instance',
     title: i.name,
-    subtitle: i.kind === 'cloud' ? 'Convex Cloud' : i.url.replace(/^https?:\/\//, ''),
+    subtitle: i.url.replace(/^https?:\/\//, ''),
+    tags: [
+      i.kind === 'cloud' ? { label: `Convex Cloud${i.deployment_type ? ` · ${i.deployment_type}` : ''}`, icon: Cloud } : { label: 'Self-hosted', icon: Server },
+      ...(unprotected.includes(i) ? [{ label: data.jobs.some((j) => j.instance_id === i.id) ? 'Job paused' : 'No job', tone: 'warning' as const }] : []),
+    ],
     status: i.busy ? 'running' : runStatusDot(i.last_status as 'ok' | 'partial' | 'failed' | null),
-    to: '/instances',
+    ...entityHref('instance', i.id),
   }))
-  const jobNodes = data.jobs.map((j) => ({
+  // Jobs sit next to the instance they back up and destinations next to the first job that writes
+  // to them, which keeps the lines between columns from crossing more than they must.
+  const instanceOrder = new Map(data.instances.map((i, n) => [i.id, n]))
+  const orderedJobs = [...data.jobs].sort((a, b) => (instanceOrder.get(a.instance_id) ?? 0) - (instanceOrder.get(b.instance_id) ?? 0))
+  const jobNodes: TopologyNode[] = orderedJobs.map((j) => ({
     id: j.id,
-    kind: 'job' as const,
+    kind: 'job',
     title: j.name,
-    subtitle: j.cron ? `cron ${j.cron}` : 'manual only',
+    subtitle: describeCron(j.cron),
+    subtitleMono: Boolean(j.cron) && describeCron(j.cron) === j.cron,
+    tags: [
+      j.running
+        ? { label: 'Running now', tone: 'running' as const }
+        : !j.cron
+          ? { label: 'Manual runs only' }
+          : j.enabled
+            ? { label: `Next ${timeAgo(j.next_run)}` }
+            : { label: 'Paused', icon: Pause, tone: 'warning' as const },
+    ],
     status: worstDot(data.edges.filter((e) => e.to === j.id).map((e) => e.health)),
-    to: '/jobs',
+    ...entityHref('job', j.id),
   }))
-  const destinationNodes = data.destinations.map((d) => ({
-    id: d.id,
-    kind: 'destination' as const,
-    title: d.name,
-    subtitle: d.summary,
-    status: worstDot(data.edges.filter((e) => e.to === d.id).map((e) => e.health)),
-    to: '/destinations',
-  }))
+  const firstJob = (destinationId: string) => {
+    const n = orderedJobs.findIndex((j) => j.destination_ids.includes(destinationId))
+    return n === -1 ? orderedJobs.length : n
+  }
+  const destinationNodes: TopologyNode[] = [...data.destinations]
+    .sort((a, b) => firstJob(a.id) - firstJob(b.id))
+    .map((d) => ({
+      id: d.id,
+      kind: 'destination',
+      title: d.name,
+      subtitle: d.kind === 'local' ? d.summary : `${d.bucket ?? ''}${d.region && d.region !== 'auto' ? ` · ${d.region}` : ''}`,
+      tags: [{ label: PROVIDER_NAME[d.provider] ?? d.provider }, ...(d.objectLock ? [{ label: `Locked ${d.objectLock.days}d`, icon: Lock }] : [])],
+      status: worstDot(data.edges.filter((e) => e.to === d.id).map((e) => e.health)),
+      ...entityHref('destination', d.id),
+    }))
 
   return (
     <>
@@ -130,13 +157,15 @@ function Overview() {
         <Card>
           <CardHeader>
             <CardTitle>Topology</CardTitle>
-            <CardDescription>Instances → jobs → destinations, colored by last-run health.</CardDescription>
+            <CardDescription>
+              Read left to right: a job backs up an instance and stores a copy in each destination it points at. Lines show how the last run went.
+            </CardDescription>
             <CardAction>
               <div className="text-muted-foreground hidden items-center gap-3 text-xs sm:flex">
                 <Legend color="bg-success" label="Succeeded" />
                 <Legend color="bg-danger" label="Failed" />
                 <Legend color="bg-running" label="Running" />
-                <Legend color="bg-muted-foreground/40" label="No runs" />
+                <Legend color="bg-muted-foreground/40" label="Never ran" />
               </div>
             </CardAction>
             {/* Mobile: the legend moves into normal flow below the description (no room for it
